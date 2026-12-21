@@ -50,7 +50,7 @@ local MAX_OUTCOME_CONSEQUENCES = 16
 local MAX_OUTCOME_TEXT = 300
 local MAX_TIMESTAMP = 4102444800
 local MAX_REMOTES = 128
-local MAX_CALL_TIMES = 2000
+local MAX_OUTCOME_MONITORS = 16
 local function safe(fn, ...)
     local ok, result = pcall(fn, ...)
     if ok then return result end
@@ -323,6 +323,8 @@ end
 -- ============================================================
 -- 5. Candidate fingerprints use equal-weight keyword markers; heuristic only. High: >=80% with at least 3 hits; medium: >=50% with at least 2 hits.
 -- ============================================================
+-- Evidence comes only from flagged (warn/fail) findings that are not baseline or confirmed benign:
+-- remote names, script names, matched source keywords, and executor global names.
 local FingerprintDB = {
     known = {
         {name="Hyperion / Byfron", type="client integrity", approach="binary + server",
@@ -342,7 +344,7 @@ local FingerprintDB = {
              {kind="remote", kw="krampus"},
              {kind="script", kw="krampus"},
              {kind="source", kw="krampus"},
-             {kind="remote", kw="detection"},
+             {kind="remote", kw="detect"},
              {kind="remote", kw="sentry"},
          },
         },
@@ -369,7 +371,6 @@ local FingerprintDB = {
              {kind="remote", kw="aa_"},
              {kind="script", kw="aa_"},
              {kind="remote", kw="anticheat"},
-             {kind="remote", kw="check"},
          },
         },
         {name="Sirhurt-Internal", type="client-side hook + kick",
@@ -383,11 +384,12 @@ local FingerprintDB = {
         {name="Generic Luau AC (movement)", type="client-side hook",
          approach="movement + physics validation",
          markers={
-             {kind="remote", kw="walkspeed"},
-             {kind="remote", kw="speed"},
-             {kind="remote", kw="jump"},
-             {kind="remote", kw="position"},
-             {kind="remote", kw="check"},
+             {kind="remote", kw="walkspeedcheck"},
+             {kind="remote", kw="speedcheck"},
+             {kind="remote", kw="jumpcheck"},
+             {kind="source", kw="walkspeedcheck"},
+             {kind="source", kw="speedcheck"},
+             {kind="source", kw="jumpcheck"},
          },
         },
         {name="Generic Luau AC (integrity)", type="client-side hook",
@@ -396,7 +398,6 @@ local FingerprintDB = {
              {kind="remote", kw="integrity"},
              {kind="source", kw="getgc"},
              {kind="source", kw="getloadedmodules"},
-             {kind="remote", kw="module"},
          },
         },
         {name="Custom remote validator", type="server-side",
@@ -404,8 +405,6 @@ local FingerprintDB = {
          markers={
              {kind="remote", kw="verify"},
              {kind="remote", kw="validate"},
-             {kind="remote", kw="check"},
-             {kind="remote", kw="state"},
          },
         },
     },
@@ -414,47 +413,72 @@ local FingerprintDB = {
 local findings, findingsIndex
 local Fingerprint = {matches = {}, primary = nil, confidence = "low"}
 
-local function scoreFingerprint(fp)
+local function joinEvidence(list)
+    if #list == 0 then return "" end
+    return "\n" .. table.concat(list, "\n") .. "\n"
+end
+
+local function fingerprintEvidence()
+    local remotes, scripts, sources, globals = {}, {}, {}, {}
+    for _, e in ipairs(findings.remotes or {}) do
+        if e.level == "warn" or e.level == "fail" then
+            local key = findingKey("remotes", e)
+            if not Baseline[key] and Reputation.Get(key) ~= "confirmed_benign" then
+                local name = type(e.remoteName) == "string" and e.remoteName or (e.text:match("^'([^']*)'") or "")
+                remotes[#remotes+1] = name:lower()
+            end
+        end
+    end
+    for _, e in ipairs(findings.scripts or {}) do
+        if e.level == "warn" or e.level == "fail" then
+            local key = findingKey("scripts", e)
+            if not Baseline[key] and Reputation.Get(key) ~= "confirmed_benign" then
+                local srcKw = e.text:match("source matched '([^']*)'")
+                if srcKw then
+                    sources[#sources+1] = srcKw:lower()
+                else
+                    local prefix = e.text:match("^(.-) at ") or e.text
+                    scripts[#scripts+1] = prefix:lower()
+                end
+            end
+        end
+    end
+    if type(globalEnv) == "table" then
+        for k in pairs(globalEnv) do
+            if type(k) == "string" then globals[#globals+1] = k:lower() end
+        end
+    end
+    return {
+        remote = joinEvidence(remotes),
+        script = joinEvidence(scripts),
+        source = joinEvidence(sources),
+        global = joinEvidence(globals),
+    }
+end
+
+local function scoreFingerprint(fp, ev)
     local matched, total = 0, 0
     local hits = {}
     for _, m in ipairs(fp.markers) do
         total = total + 1
-        local hit = false
-        if m.kind == "remote" then
-            for _, e in ipairs(findings.remotes or {}) do
-                if e.text:lower():find(m.kw, 1, true) then hit = true break end
-            end
-        elseif m.kind == "script" then
-            for _, e in ipairs(findings.scripts or {}) do
-                if e.text:lower():find(m.kw, 1, true) then hit = true break end
-            end
-        elseif m.kind == "source" then
-            for _, e in ipairs(findings.scripts or {}) do
-                if e.text:lower():find(m.kw, 1, true) or e.text:lower():find("source matched '" .. m.kw, 1, true) then
-                    hit = true break
-                end
-            end
-        elseif m.kind == "global" then
-            if type(globalEnv) == "table" then
-                for k in pairs(globalEnv) do
-                    if type(k) == "string" and k:lower():find(m.kw, 1, true) then hit = true break end
-                end
-            end
+        local hay = ev and ev[m.kind]
+        if type(hay) == "string" and m.kw ~= "" and hay:find(m.kw, 1, true) then
+            matched = matched + 1
+            table.insert(hits, m.kind .. ":" .. m.kw)
         end
-        if hit then matched = matched + 1; table.insert(hits, m.kind .. ":" .. m.kw) end
     end
     return matched, total, hits
 end
 
 local function classifyFingerprint()
+    local ev = fingerprintEvidence()
     Fingerprint.matches = {}
     Fingerprint.primary, Fingerprint.confidence = nil, "low"
     for _, fp in ipairs(FingerprintDB.known) do
-        local matched, total, hits = scoreFingerprint(fp)
-        if matched > 0 then
-            local ratio = matched / total
+        local matched, total, hits = scoreFingerprint(fp, ev)
+        if matched > 0 and total > 0 then
             table.insert(Fingerprint.matches, {
-                name=fp.name, matched=matched, total=total, ratio=ratio,
+                name=fp.name, matched=matched, total=total, ratio=matched / total,
                 hits=hits,
             })
         end
@@ -463,15 +487,17 @@ local function classifyFingerprint()
         if a.ratio ~= b.ratio then return a.ratio > b.ratio end
         return a.matched > b.matched
     end)
-    if #Fingerprint.matches > 0 then
-        local top = Fingerprint.matches[1]
-        if top.ratio >= 0.8 and top.matched >= 3 then
-            Fingerprint.primary = top
-            Fingerprint.confidence = "high"
-        elseif top.ratio >= 0.5 and top.matched >= 2 then
-            Fingerprint.primary = top
-            Fingerprint.confidence = "medium"
-        end
+    -- Pick the best high-confidence candidate, else the best medium one; a 100% single-marker
+    -- match must not hide a lower-ratio match that meets the documented hit thresholds.
+    local high, medium = nil, nil
+    for _, m in ipairs(Fingerprint.matches) do
+        if not high and m.ratio >= 0.8 and m.matched >= 3 then high = m end
+        if not medium and m.ratio >= 0.5 and m.matched >= 2 then medium = m end
+    end
+    local primary = high or medium
+    if primary then
+        Fingerprint.primary = primary
+        Fingerprint.confidence = high and "high" or "medium"
     end
 end
 
@@ -549,10 +575,12 @@ end
 -- ============================================================
 local sessionId = tostring(os.time()) .. "_" .. tostring(math.random(100000, 999999))
 local currentSession = {
-    id=sessionId, account=player.Name, userId=player.UserId,
+    id=sessionId, account=(tostring(player.Name or "?")):sub(1, MAX_ACCOUNT_TEXT), userId=player.UserId,
     placeId=game.PlaceId, started=os.time(),
-    executor=Executor.name, executorVersion=Executor.version, os=Executor.os,
-    compatScore=0, sUNC=sUNC.count .. "/" .. sUNC.total,
+    executor=(tostring(Executor.name or "Unknown")):sub(1, MAX_EXECUTOR_TEXT),
+    executorVersion=(tostring(Executor.version or "?")):sub(1, MAX_EXECUTOR_TEXT),
+    os=(tostring(Executor.os or "unknown")):sub(1, MAX_EXECUTOR_TEXT),
+    compatScore=0, sUNC=(sUNC.count .. "/" .. sUNC.total):sub(1, MAX_SUNC_TEXT),
     findingCount=0, findingsByKey={}, scanComplete=false,
 }
 local shutdownRequested = false
@@ -564,6 +592,7 @@ for _, c in ipairs(CATEGORIES) do findings[c] = {} end
 
 local Reputation = {entries = {}}
 local Baseline = {}  -- set of keys marked baseline (excluded from score)
+local findingsVersion = 0  -- bumped whenever a finding's level or weight can change
 local SEV = {skip=0, ok=1, info=2, warn=3, fail=4}
 
 local function findingKey(cat, entry)
@@ -583,7 +612,10 @@ end
 
 local function applyFindingState(e, key)
     local weight = type(e.rawWeight) == "number" and e.rawWeight or (e.weight or 0)
+    if weight ~= weight then weight = 0 end
     local level = SEV[e.rawLevel] and e.rawLevel or (SEV[e.level] and e.level or "info")
+    weight = math.max(0, math.min(MAX_WEIGHT, weight))
+    if level == "ok" or level == "skip" then weight = 0 end
     local class = Reputation.Get(key)
     if class == "confirmed_ac" then
         weight, level = math.max(weight, 20), "fail"
@@ -594,9 +626,11 @@ local function applyFindingState(e, key)
         if (SEV[level] or 0) < SEV.warn then level = "warn" end
     end
     if Baseline[key] then weight = 0 end
+    weight = math.max(0, math.min(MAX_WEIGHT, weight))
     e.weight, e.level = weight, level
     local sessionFinding = currentSession.findingsByKey[key]
     if sessionFinding then sessionFinding.weight, sessionFinding.level = weight, level end
+    findingsVersion = findingsVersion + 1
 end
 
 function Reputation.Set(key, class, reason)
@@ -612,7 +646,7 @@ function Reputation.Set(key, class, reason)
             end
             if oldestKey then Reputation.entries[oldestKey] = nil end
         end
-        Reputation.entries[key] = {class=class, reason=type(reason) == "string" and reason or "", setAt=os.time()}
+        Reputation.entries[key] = {class=class, reason=type(reason) == "string" and reason:sub(1, MAX_REASON_TEXT) or "", setAt=os.time()}
     else
         return false
     end
@@ -635,8 +669,8 @@ local function push(cat, level, weight, text, extra)
         e.count = math.min(MAX_FINDING_COUNT, (e.count or 0) + 1)
         e.rawWeight = math.max(e.rawWeight or e.weight or 0, observedWeight)
         if (SEV[observedLevel] or 0) > (SEV[e.rawLevel] or 0) then e.rawLevel = observedLevel end
-        if not table.find(e.sessions, sessionId) then table.insert(e.sessions, sessionId) end
-        if not table.find(e.accounts, currentSession.account) then table.insert(e.accounts, currentSession.account) end
+        if #e.sessions < MAX_SESSIONS and not table.find(e.sessions, sessionId) then table.insert(e.sessions, sessionId) end
+        if #e.accounts < MAX_SESSIONS and not table.find(e.accounts, currentSession.account) then table.insert(e.accounts, currentSession.account) end
         if extraRemote then e.remoteName = e.remoteName or extraRemote end
         if extraPath then e.scriptPath = e.scriptPath or extraPath end
     else
@@ -651,7 +685,15 @@ local function push(cat, level, weight, text, extra)
         findingsIndex[key] = e
         table.insert(findings[cat], e)
         if #findings[cat] > MAX_FINDINGS_PER_CATEGORY then
-            local removed = table.remove(findings[cat], 1)
+            local removeAt = 1
+            if observedLevel == "warn" or observedLevel == "fail" then
+                -- Prefer evicting an unweighted observation row so changing summary rows cannot push out flagged findings.
+                for i = 1, #findings[cat] do
+                    local raw = findings[cat][i].rawLevel
+                    if raw == "ok" or raw == "info" or raw == "skip" then removeAt = i; break end
+                end
+            end
+            local removed = table.remove(findings[cat], removeAt)
             if removed then
                 local removedKey = findingKey(cat, removed)
                 findingsIndex[removedKey] = nil
@@ -761,6 +803,9 @@ local function saveNow()
     local ok, enc = pcall(function() return HttpService:JSONEncode(buildSnapshot()) end)
     if not ok then return false, "snapshot encode failed: " .. tostring(enc) end
     if type(enc) ~= "string" then return false, "snapshot encode returned no text" end
+    if #enc > MAX_SNAPSHOT_BYTES then
+        return false, "snapshot too large (" .. #enc .. " bytes; limit " .. MAX_SNAPSHOT_BYTES .. ")"
+    end
     local wrote, writeErr = pcall(writefile, getStoragePath(), enc)
     if not wrote then return false, "saved file write failed: " .. tostring(writeErr) end
     return true
@@ -848,7 +893,7 @@ local function mergeLoadedSessions(loaded)
                 findingCount=savedNumber(s.findingCount, 0, 0, MAX_FINDING_INDEX),
                 scanComplete=s.scanComplete == true,
                 endReason=type(s.endReason) == "string" and s.endReason:sub(1, MAX_EXECUTOR_TEXT) or nil,
-                ended=isFiniteNumber(s.ended) and s.ended or nil,
+                ended=savedNumber(s.ended, nil, 0, MAX_TIMESTAMP),
                 kickMessage=type(s.kickMessage) == "string" and s.kickMessage:sub(1, MAX_KICK_TEXT) or nil,
                 findingsByKey={},
                 detailsOmitted=s.detailsOmitted == true,
@@ -1050,6 +1095,7 @@ end
 
 function Outcomes.startMonitor(remoteName)
     if shutdownRequested or Outcomes.active[remoteName] then return end
+    if countKeys(Outcomes.active) >= MAX_OUTCOME_MONITORS then return end
     local base = getCharSnapshot()
     if not base then return end
     local generation = Outcomes.generation
@@ -1109,9 +1155,9 @@ end
 -- 9. Behavioral profiler (Live observation; timing is not causation)
 -- ============================================================
 local Profiler = {
-    window = 60, stateWindow = 200,
-    remotes = {}, states = {}, lastState = nil, installed = false, active = false,
+    remotes = {}, lastState = nil, installed = false, active = false,
     detachFailed = false, hook = nil, original = nil, errors = 0, renderErrors = 0, remoteKinds = 0,
+    suspiciousNames = {}, suspiciousVersion = -1,
 }
 
 local function getState()
@@ -1139,8 +1185,6 @@ local function snapState()
     if not s then return end
     local prev = Profiler.lastState
     Profiler.lastState = s
-    table.insert(Profiler.states, {t=os.clock(), snap=s})
-    if #Profiler.states > Profiler.stateWindow then table.remove(Profiler.states, 1) end
     return s, prev
 end
 
@@ -1167,6 +1211,18 @@ local function argShape(args)
     return shape
 end
 
+local function updateSuspiciousNames()
+    if Profiler.suspiciousVersion == findingsVersion then return end
+    local names = {}
+    for _, e in ipairs(findings.remotes or {}) do
+        if (e.level == "warn" or e.level == "fail") and type(e.remoteName) == "string" then
+            names[e.remoteName] = true
+        end
+    end
+    Profiler.suspiciousNames = names
+    Profiler.suspiciousVersion = findingsVersion
+end
+
 local function recordCall(remoteName, method, args, caller)
     local p = Profiler.remotes[remoteName]
     if not p then
@@ -1175,7 +1231,7 @@ local function recordCall(remoteName, method, args, caller)
         p = Profiler.remotes[profileKey]
         if not p then
             p = {name=profileKey, calls=0, firstSeen=os.clock(), lastSeen=os.clock(),
-                 shapes={}, shapeKinds=0, callTimes={}, corr={}, callers={}, callerKinds=0, suspicious=false}
+                 shapes={}, shapeKinds=0, corr={}, callers={}, callerKinds=0, suspicious=false}
             Profiler.remotes[profileKey] = p
             if not bucket then Profiler.remoteKinds = Profiler.remoteKinds + 1 end
         end
@@ -1192,10 +1248,6 @@ local function recordCall(remoteName, method, args, caller)
         local other = "(other shapes)"
         p.shapes[other] = (p.shapes[other] or 0) + 1
     end
-    table.insert(p.callTimes, os.clock())
-    while #p.callTimes > 0 and (p.callTimes[1] < os.clock() - Profiler.window or #p.callTimes > MAX_CALL_TIMES) do
-        table.remove(p.callTimes, 1)
-    end
     if caller and caller.path then
         local key = (caller.path .. ":" .. caller.line):sub(1, 300)
         if p.callers[key] then
@@ -1205,14 +1257,9 @@ local function recordCall(remoteName, method, args, caller)
             p.callerKinds = p.callerKinds + 1
         end
     end
-    -- Check if this is a known suspicious remote — if so, start outcome monitor
-    local isSuspicious = false
-    for _, e in ipairs(findings.remotes or {}) do
-        if e.remoteName == remoteName and (e.level == "warn" or e.level == "fail") then
-            isSuspicious = true break
-        end
-    end
-    if isSuspicious then
+    -- Check the cached suspicious-remote set; it is rebuilt only after findings change.
+    updateSuspiciousNames()
+    if Profiler.suspiciousNames[remoteName] == true then
         p.suspicious = true
         Outcomes.startMonitor(remoteName)
     end
@@ -1264,7 +1311,7 @@ local function installProfilerHook()
                     recordCall(nm, m, args, callstackTrace())
                 elseif m == "Kick" and self == player then
                     currentSession.endReason = "kicked"
-                    currentSession.kickMessage = tostring(args[1] or "")
+                    currentSession.kickMessage = tostring(args[1] or ""):sub(1, MAX_KICK_TEXT)
                     currentSession.ended = os.time()
                     saveNow()
                 end
@@ -1435,8 +1482,10 @@ local function generateRecommendations()
         end
     end
     if noiseCount >= 5 then
-        table.insert(Recommendations.items, {priority="info", text=noiseCount .. " single-observation findings. Shift-click a cosmetic Detection row to baseline it."})
+        table.insert(Recommendations.items, {priority="info", text=noiseCount .. " single-observation findings. Shift-click a Detection row to mark it baseline; baseline findings stay visible but add no score."})
     end
+
+    table.insert(Recommendations.items, {priority="info", text="Signal score sums local observations only (0-100); it is not proof about server-side protection or account standing."})
 
     -- Sort: fail > high > warn > info
     local order = {fail=0, high=1, warn=2, info=3}
@@ -1463,9 +1512,9 @@ local function fmtAgo(t)
 end
 
 local SIG = {
-    remote = {"report","detect","flag","kick","ban","punish","cheat","hack","guard","sentry","trust","security","verify","validate","integrity","audit","suspicious","anomaly","violation","strike","warn","moderat","byfron","hyperion","krampus","anticheat","_ac","ac_","watchdog","monitor","sanction","enforce","patrol"},
-    script = {"anti","ac_","_ac","guard","sentry","watch","detect","security","shield","protect","suspicious","moderat","integrity","trust","byfron","hyperion","krampus","watchdog","patrol","enforce","monitor"},
-    source = {"anticheat","anti_cheat","anti-cheat","detection","suspicious","violation","integritycheck","integrity_check","tamper","kickplayer","banplayer","flagplayer","reportplayer","hyperion","byfron","krampus","watchdog","humanoidstate","walkspeedcheck","speedcheck","jumpcheck"},
+    remote = {"report","detect","flag","kick","ban","punish","cheat","hack","guard","sentry","trust","security","verify","validate","integrity","audit","suspicious","anomaly","violation","strike","warn","moderat","byfron","hyperion","krampus","anticheat","_ac","ac_","watchdog","monitor","sanction","enforce","patrol","adonis","exploiter","umg_","aa_","walkspeedcheck","speedcheck","jumpcheck"},
+    script = {"anti","ac_","_ac","guard","sentry","watch","detect","security","shield","protect","suspicious","moderat","integrity","trust","byfron","hyperion","krampus","watchdog","patrol","enforce","monitor","adonis","umg_","aa_","sirhurt"},
+    source = {"anticheat","anti_cheat","anti-cheat","detection","suspicious","violation","integritycheck","integrity_check","tamper","kickplayer","banplayer","flagplayer","reportplayer","hyperion","byfron","krampus","watchdog","humanoidstate","walkspeedcheck","speedcheck","jumpcheck","memoryintegrity","getgc","getloadedmodules","sirhurt","injectdetect"},
     attr = {"detect","flag","kick","report","ban","suspicious","violation","trust","verify","warn","strike","count","score","anomaly"},
     tag = {"anticheat","ac_","_ac","sentry","guard","watch","flagged","suspicious"},
 }
@@ -1791,7 +1840,7 @@ threatFill.Parent = summaryBar
 Instance.new("UICorner", threatFill).CornerRadius = UDim.new(0, 6)
 
 local threatLabel = Instance.new("TextLabel")
-threatLabel.Text = "  Threat: --"
+threatLabel.Text = "  Signal score: --"
 threatLabel.Size = UDim2.new(1, -8, 0, 24)
 threatLabel.BackgroundTransparency = 1
 threatLabel.TextColor3 = Color3.fromRGB(240, 240, 245)
@@ -1989,13 +2038,16 @@ local function scoreAll()
     local t = 0
     for cat, list in pairs(findings) do
         for _, f in ipairs(list) do
-            if not Baseline[findingKey(cat, f)] then t = t + (f.weight or 0) end
+            if not Baseline[findingKey(cat, f)] then
+                local w = f.weight or 0
+                if w > 0 then t = t + w end
+            end
         end
     end
-    return math.min(100, t)
+    return math.max(0, math.min(100, t))
 end
 local function threatBand(s)
-    if s < 15 then return "No signals", Color3.fromRGB(80,200,120)
+    if s < 15 then return "No scored signals", Color3.fromRGB(80,200,120)
     elseif s < 35 then return "Low signals", Color3.fromRGB(90,160,230)
     elseif s < 60 then return "Some signals", Color3.fromRGB(230,190,80)
     elseif s < 85 then return "Many signals", Color3.fromRGB(230,130,70)
@@ -2031,7 +2083,7 @@ local function renderOverview()
     local band, color = threatBand(score)
     threatFill.Size = UDim2.new(score / 100, 0, 1, 0)
     threatFill.BackgroundColor3 = color
-    threatLabel.Text = string.format("  Threat: %d / 100  —  %s", score, band)
+    threatLabel.Text = string.format("  Signal score: %d / 100  —  %s", score, band)
     if Fingerprint.primary then
         archLabel.Text = string.format("  Candidate: %s (%s heuristic confidence)  ·  Architecture: %s",
             Fingerprint.primary.name, Fingerprint.confidence, Arch.classification)
@@ -2058,8 +2110,11 @@ local function renderOverview()
         local list = findings[cat]
         local w, bad = 0, 0
         for _, f in ipairs(list) do
-            if not Baseline[findingKey(cat, f)] then w = w + (f.weight or 0) end
-            if f.level == "warn" or f.level == "fail" then bad = bad + 1 end
+            if not Baseline[findingKey(cat, f)] then
+                local fw = f.weight or 0
+                if fw > 0 then w = w + fw end
+                if f.level == "warn" or f.level == "fail" then bad = bad + 1 end
+            end
         end
         addRow("Overview", bad > 0 and "warn" or "ok",
             string.format("%-12s  %d findings, %d flagged, weight %d", cat, #list, bad, w))
@@ -2314,7 +2369,7 @@ local function renderFingerprint()
         return
     end
     for _, m in ipairs(Fingerprint.matches) do
-        local lvl = m.ratio >= 0.5 and "warn" or "info"
+        local lvl = (m.ratio >= 0.5 and m.matched >= 2) and "warn" or "info"
         addRow("Fingerprint", lvl,
             string.format("%s — %d/%d markers (%.0f%%)", m.name, m.matched, m.total, m.ratio*100))
         for _, hit in ipairs(m.hits) do
@@ -2322,7 +2377,7 @@ local function renderFingerprint()
         end
     end
     addHeader("Fingerprint", "How it works")
-    addRow("Fingerprint", "info", "Markers include remote names, script names, source keywords and globals.")
+    addRow("Fingerprint", "info", "Markers read flagged non-baseline findings: remote names, script names, source keywords and globals.")
     addRow("Fingerprint", "info", "Generic keywords overlap; matches are leads, not identifications.")
 end
 
@@ -2667,8 +2722,9 @@ exportBtn.MouseButton1Click:Connect(function()
         notify("JSON failed: snapshot build failed: " .. tostring(payload))
         task.wait(1); exportBtn.Text = "JSON"; return
     end
-    payload.score = scoreAll()
-    payload.band = (threatBand(scoreAll()))
+    local score = scoreAll()
+    payload.score = score
+    payload.band = (threatBand(score))
     payload.sUNCStatus = {present=sUNC.present, missing=sUNC.missing, count=sUNC.count, total=sUNC.total}
     payload.fingerprintMatches = Fingerprint.matches
     payload.recommendations = Recommendations.items
@@ -2726,7 +2782,8 @@ wipeBtn.MouseButton1Click:Connect(function()
     currentSession.findingsByKey = {}
     currentSession.findingCount = 0
     currentSession.scanComplete = false
-    Profiler.remotes = {}; Profiler.states = {}; Profiler.lastState = nil
+    findingsVersion = findingsVersion + 1
+    Profiler.remotes = {}; Profiler.lastState = nil
     Profiler.remoteKinds = 0
     Profiler.errors, Profiler.renderErrors = 0, 0
     Outcomes.entries = {}; Outcomes.active = {}; AutoProbe.results = {}

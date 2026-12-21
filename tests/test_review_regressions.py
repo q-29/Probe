@@ -146,16 +146,18 @@ class ReviewRegressionTests(unittest.TestCase):
 
     def test_fingerprint_confidence_matches_documented_thresholds(self) -> None:
         classify = section("local function classifyFingerprint()", "-- 6. Local hook visibility")
-        high_at = classify.index("if top.ratio >= 0.8 and top.matched >= 3 then")
-        medium_at = classify.index("elseif top.ratio >= 0.5 and top.matched >= 2 then")
+        self.assertIn("local ev = fingerprintEvidence()", classify)
+        self.assertIn("local matched, total, hits = scoreFingerprint(fp, ev)", classify)
+        self.assertIn("if matched > 0 and total > 0 then", classify)
+        self.assertIn("local high, medium = nil, nil", classify)
+        high_at = classify.index("if not high and m.ratio >= 0.8 and m.matched >= 3 then high = m end")
+        medium_at = classify.index("if not medium and m.ratio >= 0.5 and m.matched >= 2 then medium = m end")
+        primary_at = classify.index("local primary = high or medium")
         self.assertLess(high_at, medium_at)
-        high_branch = classify[high_at:medium_at]
-        medium_branch = classify[medium_at:]
-        self.assertIn("Fingerprint.primary = top", high_branch)
-        self.assertIn('Fingerprint.confidence = "high"', high_branch)
-        self.assertIn("Fingerprint.primary = top", medium_branch)
-        self.assertIn('Fingerprint.confidence = "medium"', medium_branch)
-        self.assertEqual(classify.count("Fingerprint.primary = top"), 2)
+        self.assertLess(medium_at, primary_at)
+        self.assertLess(primary_at, classify.index("Fingerprint.primary = primary"))
+        self.assertEqual(classify.count("Fingerprint.primary = primary"), 1)
+        self.assertIn('Fingerprint.confidence = high and "high" or "medium"', classify)
         self.assertIn("Fingerprint.primary, Fingerprint.confidence = nil, \"low\"", classify)
 
     def test_controls_remain_present(self) -> None:
@@ -434,19 +436,39 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertIn('notify("baseline limit reached; no change made")', detections)
         self.assertIn('addRow("Detections", "info", string.format("Baseline count: %d", countKeys(Baseline)))', detections)
 
-    def test_profiler_remotes_and_call_times_are_bounded(self) -> None:
+    def test_profiler_remotes_and_hook_path_are_bounded(self) -> None:
         self.assertIn("local MAX_REMOTES = 128", SOURCE)
-        self.assertIn("local MAX_CALL_TIMES = 2000", SOURCE)
+        self.assertIn("local MAX_OUTCOME_MONITORS = 16", SOURCE)
+        helper = section("local function updateSuspiciousNames()", "local function recordCall(")
+        self.assertIn("if Profiler.suspiciousVersion == findingsVersion then return end", helper)
+        self.assertIn('if (e.level == "warn" or e.level == "fail") and type(e.remoteName) == "string" then', helper)
+        self.assertIn("Profiler.suspiciousNames = names", helper)
         record = section("local function recordCall(", "local function callstackTrace()")
         self.assertIn("local bucket = Profiler.remoteKinds >= MAX_REMOTES", record)
         self.assertIn('local profileKey = bucket and "(other remotes)" or remoteName', record)
         self.assertIn("if not bucket then Profiler.remoteKinds = Profiler.remoteKinds + 1 end", record)
-        self.assertIn("p.callTimes[1] < os.clock() - Profiler.window or #p.callTimes > MAX_CALL_TIMES", record)
+        self.assertIn("updateSuspiciousNames()", record)
+        self.assertIn("if Profiler.suspiciousNames[remoteName] == true then", record)
+        self.assertNotIn("for _, e in ipairs(findings.remotes", record)
         self.assertIn("Outcomes.startMonitor(remoteName)", record)
+        self.assertNotIn("callTimes", SOURCE)
+        self.assertNotIn("MAX_CALL_TIMES", SOURCE)
+        self.assertNotIn("Profiler.states", SOURCE)
+        self.assertNotIn("stateWindow", SOURCE)
+        snap = section("local function snapState()", "local function argShape(")
+        self.assertNotIn("table.insert", snap)
+        self.assertNotIn("table.remove", snap)
+        apply = section("local function applyFindingState(", "function Reputation.Set(")
+        self.assertIn("findingsVersion = findingsVersion + 1", apply)
         wipe = section("local wipeArmedUntil, wipeArmToken = 0, 0", "local closePending")
+        self.assertIn("findingsVersion = findingsVersion + 1", wipe)
         self.assertIn("Profiler.remoteKinds = 0", wipe)
         profiler = section("local Profiler = {", "local function getState()")
         self.assertIn("remoteKinds = 0", profiler)
+        self.assertIn("suspiciousNames = {}, suspiciousVersion = -1", profiler)
+        self.assertNotIn("callTimes", profiler)
+        start = section("function Outcomes.startMonitor(remoteName)", "-- 9. Behavioral profiler")
+        self.assertIn("if countKeys(Outcomes.active) >= MAX_OUTCOME_MONITORS then return end", start)
 
     def test_get_state_tolerates_getstate_errors_and_parts_are_shared(self) -> None:
         parts = section("local function getCharacterParts()", "local function getCharSnapshot()")
@@ -482,14 +504,14 @@ class ReviewRegressionTests(unittest.TestCase):
     def test_shared_key_and_count_helpers_replace_duplicate_logic(self) -> None:
         self.assertIn("local function countKeys(t)", SOURCE)
         score = section("local function scoreAll()", "local function threatBand(s)")
-        self.assertIn("if not Baseline[findingKey(cat, f)] then t = t + (f.weight or 0) end", score)
+        self.assertIn("if not Baseline[findingKey(cat, f)] then\n                local w = f.weight or 0\n                if w > 0 then t = t + w end", score)
         overview = section("local function renderOverview()", "local function renderComparison()")
-        self.assertIn("if not Baseline[findingKey(cat, f)] then w = w + (f.weight or 0) end", overview)
+        self.assertIn("if not Baseline[findingKey(cat, f)] then\n                local fw = f.weight or 0\n                if fw > 0 then w = w + fw end", overview)
         recs = section("local function generateRecommendations()", "-- 12. Local scan probes (read-only)")
         self.assertIn("not Baseline[findingKey(cat, e)]", recs)
         live = section("local function renderLive()", "local function renderStealth()")
         self.assertIn("local shapeCount = countKeys(p.shapes)", live)
-        self.assertIn("if not Baseline[findingKey(cat, f)] then w = w + (f.weight or 0) end", overview)
+        self.assertIn("if not Baseline[findingKey(cat, f)] then\n                local fw = f.weight or 0\n                if fw > 0 then w = w + fw end", overview)
         push_section = section("local function push(", "local function saveNow()")
         self.assertIn('local key = cat .. "|" .. text', push_section)
         findings_section = section("local function mergeLoadedFindings(loaded)", "local function mergeLoadedPrefs(loaded)")
@@ -506,6 +528,7 @@ class ReviewRegressionTests(unittest.TestCase):
         for decl in (
             "local SCHEMA = 8", "local LEGACY_SCHEMA = 7", "local MAX_SESSIONS = 60",
             "local MAX_REPUTATION = 2000", "local MAX_BASELINE = 2000",
+            "local MAX_OUTCOME_MONITORS = 16",
             "local MAX_FINDING_TEXT = 2048", "local MAX_FINDINGS_PER_CATEGORY = 500",
             "local MAX_FINDING_COUNT = 1000000", "local MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024",
             "local MAX_REMOTE_NAME = 255", "local MAX_SCRIPT_PATH = 1024",
@@ -700,9 +723,9 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertIn('if not Profiler.installed then', live)
         self.assertIn('notify("Live refused: observer hook unavailable in this executor")', live)
         self.assertIn('if not features.getrawmetatable or not features.setreadonly or not hasNamecallMethod then return end', SOURCE)
-        score = section("local function scoreFingerprint(", "local function classifyFingerprint()")
-        self.assertIn('elseif m.kind == "global" then\n            if type(globalEnv) == "table" then', score)
-        self.assertNotIn("getgenv", score)
+        fingerprint = section("local function fingerprintEvidence()", "local function scoreFingerprint(")
+        self.assertIn('if type(globalEnv) == "table" then', fingerprint)
+        self.assertNotIn("getgenv", fingerprint)
         self.assertIn('push("hooks", "skip", 0, "Skipped: compat failed")', SOURCE)
 
     def test_render_live_and_connections_report_remainders(self) -> None:
@@ -718,6 +741,143 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertNotIn("Stealth.findings", SOURCE)
         self.assertNotIn("Stealth.detectable", SOURCE)
         self.assertIn("local Stealth = {tests = {}, score = 0, total = 0}", SOURCE)
+
+
+    def test_score_is_bounded_and_ignores_non_flag_states(self) -> None:
+        apply = section("local function applyFindingState(", "function Reputation.Set(")
+        self.assertIn("weight = math.max(0, math.min(MAX_WEIGHT, weight))", apply)
+        self.assertIn('if level == "ok" or level == "skip" then weight = 0 end', apply)
+        self.assertIn('if class == "confirmed_ac" then\n        weight, level = math.max(weight, 20), "fail"', apply)
+        self.assertIn("if Baseline[key] then weight = 0 end", apply)
+        self.assertIn("findingsVersion = findingsVersion + 1", apply)
+        score = section("local function scoreAll()", "local function threatBand(s)")
+        self.assertIn("if not Baseline[findingKey(cat, f)] then", score)
+        self.assertIn("if w > 0 then t = t + w end", score)
+        self.assertIn("return math.max(0, math.min(100, t))", score)
+        self.assertNotIn("t = t + (f.weight or 0)", score)
+        bands = section("local function threatBand(s)", "local function renderRecommendations()")
+        self.assertIn('if s < 15 then return "No scored signals"', bands)
+        overview = section("local function renderOverview()", "local function renderComparison()")
+        self.assertIn('threatLabel.Text = string.format("  Signal score: %d / 100  —  %s", score, band)', overview)
+        self.assertIn("if not Baseline[findingKey(cat, f)] then\n                local fw = f.weight or 0\n                if fw > 0 then w = w + fw end\n                if f.level == \"warn\" or f.level == \"fail\" then bad = bad + 1 end", overview)
+        self.assertIn('threatLabel.Text = "  Signal score: --"', SOURCE)
+        self.assertNotIn("Threat:", SOURCE)
+        push = section("local function push(", "local STORAGE_FOLDER")
+        self.assertIn('if observedLevel == "warn" or observedLevel == "fail" then', push)
+        self.assertIn("local raw = findings[cat][i].rawLevel", push)
+        self.assertIn('if raw == "ok" or raw == "info" or raw == "skip" then removeAt = i; break end', push)
+        self.assertIn("local removed = table.remove(findings[cat], removeAt)", push)
+        self.assertIn("if #e.sessions < MAX_SESSIONS and not table.find(e.sessions, sessionId) then table.insert(e.sessions, sessionId) end", push)
+        self.assertIn("if #e.accounts < MAX_SESSIONS and not table.find(e.accounts, currentSession.account) then table.insert(e.accounts, currentSession.account) end", push)
+
+    def test_fingerprint_evidence_is_flagged_and_matches_the_right_field(self) -> None:
+        ev = section("local function joinEvidence(list)", "local function scoreFingerprint(")
+        self.assertIn('if e.level == "warn" or e.level == "fail" then', ev)
+        self.assertIn('if not Baseline[key] and Reputation.Get(key) ~= "confirmed_benign" then', ev)
+        self.assertIn('local name = type(e.remoteName) == "string" and e.remoteName or (e.text:match("^\'([^\']*)\'") or "")', ev)
+        self.assertIn('if srcKw then\n                    sources[#sources+1] = srcKw:lower()\n                else', ev)
+        self.assertIn('local prefix = e.text:match("^(.-) at ") or e.text', ev)
+        self.assertIn('if type(globalEnv) == "table" then', ev)
+        self.assertNotIn("getgenv", ev)
+        self.assertIn("remote = joinEvidence(remotes)", ev)
+        self.assertIn("source = joinEvidence(sources)", ev)
+        score = section("local function scoreFingerprint(fp, ev)", "local function classifyFingerprint()")
+        self.assertIn("local hay = ev and ev[m.kind]", score)
+        self.assertIn('if type(hay) == "string" and m.kw ~= "" and hay:find(m.kw, 1, true) then', score)
+        self.assertNotIn("findings.remotes", score)
+        self.assertNotIn("findings.scripts", score)
+        self.assertNotIn("globalEnv", score)
+
+    def test_fingerprint_markers_match_scanner_keywords(self) -> None:
+        sig_src = section("local SIG = {", "local function anyMatch(")
+        sig = {}
+        for name in ("remote", "script", "source"):
+            match = re.search(r"\n    " + name + r" = \{([^}]*)\}", sig_src)
+            self.assertIsNotNone(match, name)
+            sig[name] = re.findall(r'"([^"]+)"', match.group(1))
+        db = section("local FingerprintDB = {", "local findings, findingsIndex")
+        markers = re.findall(r'\{kind="(remote|script|source|global)", kw="([^"]+)"\}', db)
+        self.assertGreaterEqual(len(markers), 30)
+        for kind, kw in markers:
+            if kind == "global":
+                continue
+            self.assertTrue(any(kw in s or s in kw for s in sig[kind]), (kind, kw))
+            if kind == "source":
+                self.assertTrue(any(kw in s for s in sig["source"]), ("source marker must be a recorded source keyword", kw))
+        for kw in ("adonis", "exploiter", "umg_", "aa_", "walkspeedcheck"):
+            self.assertIn(kw, sig["remote"])
+        for kw in ("adonis", "umg_", "aa_", "sirhurt"):
+            self.assertIn(kw, sig["script"])
+        for kw in ("memoryintegrity", "getgc", "getloadedmodules", "sirhurt", "injectdetect"):
+            self.assertIn(kw, sig["source"])
+        self.assertNotIn('{kind="remote", kw="check"}', db)
+        self.assertIn('{name="Generic Luau AC (movement)"', db)
+        self.assertIn('{kind="remote", kw="speedcheck"}', db)
+        self.assertIn('{kind="source", kw="jumpcheck"}', db)
+        self.assertIn('{name="Custom remote validator"', db)
+
+    def test_recommendations_make_no_safety_or_evasion_claims(self) -> None:
+        recs = section("local function generateRecommendations()", "-- 12. Local scan probes (read-only)")
+        render = section("local function renderRecommendations()", "local function renderOverview()")
+        for text in (recs, render):
+            code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("--"))
+            low = code.lower()
+            for banned in ("safe", "undetect", "ban-proof", "banproof", "ban proof", "bypass", "evade", "conceal", "avoid detection", "not detected"):
+                self.assertNotIn(banned, low, banned)
+        self.assertIn("Shift-click a Detection row to mark it baseline; baseline findings stay visible but add no score.", recs)
+        self.assertNotIn("cosmetic", SOURCE)
+        self.assertIn("not assurance about detection", render)
+        self.assertIn("local results are heuristics, not assurance about detection", SOURCE)
+        self.assertIn("coverage is not proof of identity", SOURCE)
+
+    def test_round_trip_clamps_and_size_guard_match_loader(self) -> None:
+        head = section("local sessionId = tostring(os.time())", "local shutdownRequested = false")
+        self.assertIn('account=(tostring(player.Name or "?")):sub(1, MAX_ACCOUNT_TEXT)', head)
+        self.assertIn('executor=(tostring(Executor.name or "Unknown")):sub(1, MAX_EXECUTOR_TEXT)', head)
+        self.assertIn('executorVersion=(tostring(Executor.version or "?")):sub(1, MAX_EXECUTOR_TEXT)', head)
+        self.assertIn('os=(tostring(Executor.os or "unknown")):sub(1, MAX_EXECUTOR_TEXT)', head)
+        self.assertIn('sUNC=(sUNC.count .. "/" .. sUNC.total):sub(1, MAX_SUNC_TEXT)', head)
+        rep = section("function Reputation.Set(key, class, reason)", "local function push(")
+        self.assertIn('reason=type(reason) == "string" and reason:sub(1, MAX_REASON_TEXT) or ""', rep)
+        hook = section("local function installProfilerHook()", "local function detachProfilerHook()")
+        self.assertIn('currentSession.kickMessage = tostring(args[1] or ""):sub(1, MAX_KICK_TEXT)', hook)
+        sessions = section("local function mergeLoadedSessions(loaded)", "local function mergeLoadedFindings(loaded)")
+        self.assertIn("ended=savedNumber(s.ended, nil, 0, MAX_TIMESTAMP)", sessions)
+        self.assertIn('kickMessage=type(s.kickMessage) == "string" and s.kickMessage:sub(1, MAX_KICK_TEXT) or nil', sessions)
+        save = section("local function saveNow()", "local function persistLoad()")
+        self.assertIn('return false, "snapshot too large (" .. #enc .. " bytes; limit " .. MAX_SNAPSHOT_BYTES .. ")"', save)
+        self.assertLess(save.index("#enc > MAX_SNAPSHOT_BYTES"), save.index("pcall(writefile"))
+        snapshot = section("local function buildSnapshot()", "local function saveNow()")
+        for field in ("key=e.key or (cat .. \"|\" .. e.text)", "level=e.level", "weight=e.weight", "rawLevel=e.rawLevel", "rawWeight=e.rawWeight", "text=e.text", "firstSeen=e.firstSeen", "lastSeen=e.lastSeen", "count=e.count", "sessions=e.sessions", "accounts=e.accounts", "remoteName=e.remoteName", "scriptPath=e.scriptPath"):
+            self.assertIn(field, snapshot)
+        findings_merge = section("local function mergeLoadedFindings(loaded)", "local function mergeLoadedPrefs(loaded)")
+        for token in ("e.rawLevel", "e.rawWeight", "e.weight", "e.count", "e.firstSeen", "e.lastSeen", "e.sessions", "e.accounts", "e.remoteName", "e.scriptPath"):
+            self.assertIn(token, findings_merge)
+        outcomes = section("function Outcomes.serialise()", "local function getCharacterParts()")
+        self.assertIn("remote = e.remote, at = e.at", outcomes)
+        self.assertIn("consequences = e.consequences", outcomes)
+        outcomes_merge = section("local function mergeLoadedOutcomes(loaded)", "local function mergeLoaded(loaded)")
+        for token in ("outcome.remote", "outcome.at", "outcome.consequences"):
+            self.assertIn(token, outcomes_merge)
+        prefs_merge = section("local function mergeLoadedPrefs(loaded)", "local function mergeLoadedOutcomes(loaded)")
+        for token in ("value.class", "value.reason", "value.setAt", "loaded.baseline"):
+            self.assertIn(token, prefs_merge)
+
+    def test_export_adds_report_fields_around_one_score_snapshot(self) -> None:
+        export = section("exportBtn.MouseButton1Click:Connect(function()", "local wipeArmedUntil")
+        self.assertIn("local snapOk, payload = pcall(buildSnapshot)", export)
+        self.assertIn("local score = scoreAll()", export)
+        self.assertEqual(export.count("scoreAll()"), 1)
+        self.assertIn("payload.score = score", export)
+        self.assertIn("payload.band = (threatBand(score))", export)
+        for field in (
+            "payload.sUNCStatus = {present=sUNC.present, missing=sUNC.missing, count=sUNC.count, total=sUNC.total}",
+            "payload.fingerprintMatches = Fingerprint.matches",
+            "payload.recommendations = Recommendations.items",
+            "payload.compat = {score=Compat.score, passed=Compat.passed, failed=Compat.failed, results=Compat.results}",
+            "payload.exportedAt = os.time()",
+        ):
+            self.assertIn(field, export)
 
 
 if __name__ == "__main__":
