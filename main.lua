@@ -16,6 +16,9 @@ local LEGACY_SCHEMA = 7
 local MAX_SESSIONS = 60
 local MAX_REPUTATION = 2000
 local MAX_BASELINE = 2000
+local MAX_FINDING_TEXT = 2048
+local MAX_REMOTES = 128
+local MAX_CALL_TIMES = 2000
 local function safe(fn, ...)
     local ok, result = pcall(fn, ...)
     if ok then return result end
@@ -529,6 +532,16 @@ local Reputation = {entries = {}}
 local Baseline = {}  -- set of keys marked baseline (excluded from score)
 local SEV = {skip=0, ok=1, info=2, warn=3, fail=4}
 
+local function findingKey(cat, entry)
+    return entry.key or (cat .. "|" .. entry.text)
+end
+
+local function countKeys(t)
+    local n = 0
+    for _ in pairs(t) do n = n + 1 end
+    return n
+end
+
 function Reputation.Get(key)
     local e = Reputation.entries[key]
     return e and e.class or "unknown"
@@ -557,6 +570,14 @@ function Reputation.Set(key, class, reason)
     if class == "unknown" then
         Reputation.entries[key] = nil
     elseif allowed[class] then
+        if not Reputation.entries[key] and countKeys(Reputation.entries) >= MAX_REPUTATION then
+            local oldestKey, oldestAt = nil, nil
+            for k, v in pairs(Reputation.entries) do
+                local at = type(v) == "table" and type(v.setAt) == "number" and v.setAt or 0
+                if not oldestAt or at < oldestAt then oldestKey, oldestAt = k, at end
+            end
+            if oldestKey then Reputation.entries[oldestKey] = nil end
+        end
         Reputation.entries[key] = {class=class, reason=type(reason) == "string" and reason or "", setAt=os.time()}
     else
         return false
@@ -568,35 +589,40 @@ end
 
 local function push(cat, level, weight, text, extra)
     if not findings[cat] then findings[cat] = {} end
+    text = tostring(text):sub(1, MAX_FINDING_TEXT)
     local key = cat .. "|" .. text
     local observedWeight = type(weight) == "number" and weight or 0
     local observedLevel = SEV[level] and level or "info"
+    local extraRemote = extra and type(extra.remoteName) == "string" and extra.remoteName:sub(1, 255) or nil
+    local extraPath = extra and type(extra.scriptPath) == "string" and extra.scriptPath:sub(1, 1024) or nil
     local e = findingsIndex[key]
     if e then
         e.lastSeen = os.time()
-        e.count = (e.count or 0) + 1
+        e.count = math.min(1000000, (e.count or 0) + 1)
         e.rawWeight = math.max(e.rawWeight or e.weight or 0, observedWeight)
         if (SEV[observedLevel] or 0) > (SEV[e.rawLevel] or 0) then e.rawLevel = observedLevel end
         if not table.find(e.sessions, sessionId) then table.insert(e.sessions, sessionId) end
         if not table.find(e.accounts, currentSession.account) then table.insert(e.accounts, currentSession.account) end
-        if extra then
-            e.remoteName = e.remoteName or extra.remoteName
-            e.scriptPath = e.scriptPath or extra.scriptPath
-        end
+        if extraRemote then e.remoteName = e.remoteName or extraRemote end
+        if extraPath then e.scriptPath = e.scriptPath or extraPath end
     else
         e = {
             key=key, level=observedLevel, weight=observedWeight,
             rawLevel=observedLevel, rawWeight=observedWeight, text=text,
             firstSeen=os.time(), lastSeen=os.time(), count=1,
             sessions={sessionId}, accounts={currentSession.account},
-            remoteName=extra and extra.remoteName or nil,
-            scriptPath=extra and extra.scriptPath or nil,
+            remoteName=extraRemote,
+            scriptPath=extraPath,
         }
         findingsIndex[key] = e
         table.insert(findings[cat], e)
         if #findings[cat] > 500 then
             local removed = table.remove(findings[cat], 1)
-            if removed then findingsIndex[removed.key or (cat .. "|" .. removed.text)] = nil end
+            if removed then
+                local removedKey = findingKey(cat, removed)
+                findingsIndex[removedKey] = nil
+                currentSession.findingsByKey[removedKey] = nil
+            end
         end
     end
     applyFindingState(e, key)
@@ -628,7 +654,19 @@ local function getStoragePath()
     return storagePath
 end
 
+local function copySessionHeader(s)
+    return {
+        id=s.id, account=s.account, userId=s.userId, placeId=s.placeId, started=s.started,
+        executor=s.executor, executorVersion=s.executorVersion, os=s.os, compatScore=s.compatScore,
+        sUNC=s.sUNC, findingCount=s.findingCount, scanComplete=s.scanComplete,
+        endReason=s.endReason, ended=s.ended, kickMessage=s.kickMessage, findingsByKey={},
+    }
+end
+
 local function buildSnapshot()
+    currentSession.compatScore = Compat.score
+    currentSession.findingCount = 0
+    for _, cat in ipairs(CATEGORIES) do currentSession.findingCount = currentSession.findingCount + #findings[cat] end
     local fs = {}
     for _, cat in ipairs(CATEGORIES) do
         fs[cat] = {}
@@ -653,6 +691,18 @@ local function buildSnapshot()
         for i = #hist - MAX_SESSIONS + 1, #hist do t[#t+1] = hist[i] end
         hist = t
     end
+    local keptPrev = nil
+    for _, s in ipairs(hist) do
+        if s ~= currentSession and s.scanComplete == true
+           and (not keptPrev or (s.started or 0) > (keptPrev.started or 0)) then
+            keptPrev = s
+        end
+    end
+    local histOut = {}
+    for _, s in ipairs(hist) do
+        if s == currentSession or s == keptPrev then histOut[#histOut+1] = s
+        else histOut[#histOut+1] = copySessionHeader(s) end
+    end
     local rep = {}
     for k, v in pairs(Reputation.entries) do rep[k] = v end
     local base = {}
@@ -664,7 +714,7 @@ local function buildSnapshot()
         sUNC={count=sUNC.count, total=sUNC.total, missing=sUNC.missing},
         hookChecks={score=Stealth.score, total=Stealth.total, tests=Stealth.tests},
         fingerprint=Fingerprint.primary and {name=Fingerprint.primary.name, ratio=Fingerprint.primary.ratio, hits=Fingerprint.primary.hits} or nil,
-        sessions=hist, findings=fs, reputation=rep, baseline=base,
+        sessions=histOut, findings=fs, reputation=rep, baseline=base,
         outcomes=Outcomes.serialise(),
         architecture={classification=Arch.classification, confidence=Arch.confidence, reasons=Arch.reasons},
     }
@@ -672,9 +722,6 @@ end
 
 local function saveNow()
     if not features.file_io then return end
-    currentSession.compatScore = Compat.score
-    currentSession.findingCount = 0
-    for _, cat in ipairs(CATEGORIES) do currentSession.findingCount = currentSession.findingCount + #findings[cat] end
     local ok, enc = pcall(function() return HttpService:JSONEncode(buildSnapshot()) end)
     if ok and type(enc) == "string" then pcall(writefile, getStoragePath(), enc) end
 end
@@ -722,7 +769,7 @@ local function savedStringList(value, maxItems, maxLength)
     if type(value) ~= "table" then return out end
     for i, item in ipairs(value) do
         if i > maxItems then break end
-        if type(item) == "string" and #item <= maxLength then out[#out+1] = item end
+        if type(item) == "string" and #item > 0 and #item <= maxLength then out[#out+1] = item end
     end
     return out
 end
@@ -768,7 +815,7 @@ local function mergeLoadedSessions(loaded)
                 for key, value in pairs(s.findingsByKey) do
                     if copied >= 2000 then break end
                     if type(key) == "string" and #key > 0 and #key <= 4096 and type(value) == "table"
-                       and type(value.text) == "string" and #value.text > 0 and #value.text <= 2048
+                       and type(value.text) == "string" and #value.text > 0 and #value.text <= MAX_FINDING_TEXT
                        and type(value.category) == "string" and findings[value.category] then
                         local level = SEV[value.level] and value.level or "info"
                         savedSession.findingsByKey[key] = {
@@ -798,7 +845,7 @@ local function mergeLoadedFindings(loaded)
             local startIndex = math.max(1, #list - 499)
             for i = startIndex, #list do
                 local e = list[i]
-                if type(e) == "table" and type(e.text) == "string" and #e.text > 0 and #e.text <= 2048 then
+                if type(e) == "table" and type(e.text) == "string" and #e.text > 0 and #e.text <= MAX_FINDING_TEXT then
                     local key = cat .. "|" .. e.text
                     local rawLevel = SEV[e.rawLevel] and e.rawLevel or (SEV[e.level] and e.level or "info")
                     local rawWeight = savedNumber(e.rawWeight, savedNumber(e.weight, 0, 0, 10000), 0, 10000)
@@ -927,12 +974,18 @@ function Outcomes.serialise()
     return out
 end
 
-local function getCharSnapshot()
+local function getCharacterParts()
     local char = player.Character
     if not char then return nil end
     local hrp = char:FindFirstChild("HumanoidRootPart")
     local hum = char:FindFirstChildOfClass("Humanoid")
     if not hrp or not hum then return nil end
+    return char, hrp, hum
+end
+
+local function getCharSnapshot()
+    local char, hrp, hum = getCharacterParts()
+    if not char then return nil end
     return {
         pos = hrp.Position,
         ws = hum.WalkSpeed,
@@ -1014,17 +1067,16 @@ end
 local Profiler = {
     window = 60, stateWindow = 200,
     remotes = {}, states = {}, lastState = nil, installed = false, active = false,
-    detachFailed = false, hook = nil, original = nil, errors = 0, renderErrors = 0,
+    detachFailed = false, hook = nil, original = nil, errors = 0, renderErrors = 0, remoteKinds = 0,
 }
 
 local function getState()
-    local char = player.Character
+    local char, hrp, hum = getCharacterParts()
     if not char then return nil end
-    local hrp = char:FindFirstChild("HumanoidRootPart")
-    local hum = char:FindFirstChildOfClass("Humanoid")
-    if not hrp or not hum then return nil end
+    local stateOk, stateName = pcall(function() return hum:GetState().Name end)
     return {pos=hrp.Position, hp=hum.Health, ws=hum.WalkSpeed,
-            jp=hum.JumpPower, hh=hum.HipHeight or 0, state=(hum:GetState()).Name}
+            jp=hum.JumpPower, hh=hum.HipHeight or 0,
+            state=(stateOk and type(stateName) == "string" and stateName) or "?"}
 end
 
 local function diffState(a, b, field, thr)
@@ -1074,9 +1126,15 @@ end
 local function recordCall(remoteName, method, args, caller)
     local p = Profiler.remotes[remoteName]
     if not p then
-        p = {name=remoteName, calls=0, firstSeen=os.clock(), lastSeen=os.clock(),
-             shapes={}, shapeKinds=0, callTimes={}, corr={}, callers={}, callerKinds=0, suspicious=false}
-        Profiler.remotes[remoteName] = p
+        local bucket = Profiler.remoteKinds >= MAX_REMOTES
+        local profileKey = bucket and "(other remotes)" or remoteName
+        p = Profiler.remotes[profileKey]
+        if not p then
+            p = {name=profileKey, calls=0, firstSeen=os.clock(), lastSeen=os.clock(),
+                 shapes={}, shapeKinds=0, callTimes={}, corr={}, callers={}, callerKinds=0, suspicious=false}
+            Profiler.remotes[profileKey] = p
+            if not bucket then Profiler.remoteKinds = Profiler.remoteKinds + 1 end
+        end
     end
     p.calls = p.calls + 1
     p.lastSeen = os.clock()
@@ -1091,7 +1149,7 @@ local function recordCall(remoteName, method, args, caller)
         p.shapes[other] = (p.shapes[other] or 0) + 1
     end
     table.insert(p.callTimes, os.clock())
-    while #p.callTimes > 0 and p.callTimes[1] < os.clock() - Profiler.window do
+    while #p.callTimes > 0 and (p.callTimes[1] < os.clock() - Profiler.window or #p.callTimes > MAX_CALL_TIMES) do
         table.remove(p.callTimes, 1)
     end
     if caller and caller.path then
@@ -1326,7 +1384,7 @@ local function generateRecommendations()
     local noiseCount = 0
     for cat, list in pairs(findings) do
         for _, e in ipairs(list) do
-            if (e.level == "warn" or e.level == "fail") and (e.count or 1) <= 1 and not Baseline[cat .. "|" .. e.text] then
+            if (e.level == "warn" or e.level == "fail") and (e.count or 1) <= 1 and not Baseline[findingKey(cat, e)] then
                 noiseCount = noiseCount + 1
             end
         end
@@ -1875,8 +1933,7 @@ local function scoreAll()
     local t = 0
     for cat, list in pairs(findings) do
         for _, f in ipairs(list) do
-            local key = f.key or (cat .. "|" .. f.text)
-            if not Baseline[key] then t = t + (f.weight or 0) end
+            if not Baseline[findingKey(cat, f)] then t = t + (f.weight or 0) end
         end
     end
     return math.min(100, t)
@@ -1892,7 +1949,7 @@ end
 local function renderRecommendations()
     addHeader("Recs", "Recommended next steps")
     if #Recommendations.items == 0 then
-        addRow("Recs", "info", "No recommendations yet — run probes and outcomes will populate this")
+        addRow("Recs", "info", "No recommendations yet — recommendations come from scan results, outcomes, and local hook checks")
         return
     end
     for _, r in ipairs(Recommendations.items) do
@@ -1938,7 +1995,7 @@ local function renderOverview()
         local list = findings[cat]
         local w, bad = 0, 0
         for _, f in ipairs(list) do
-            if not Baseline[cat .. "|" .. f.text] then w = w + (f.weight or 0) end
+            if not Baseline[findingKey(cat, f)] then w = w + (f.weight or 0) end
             if f.level == "warn" or f.level == "fail" then bad = bad + 1 end
         end
         addRow("Overview", bad > 0 and "warn" or "ok",
@@ -2034,7 +2091,7 @@ local function renderDetections()
     local all = {}
     for _, cat in ipairs(cats) do
         for _, f in ipairs(findings[cat] or {}) do
-            local key = f.key or (cat .. "|" .. f.text)
+            local key = findingKey(cat, f)
             if f.level == "warn" or f.level == "fail" or Reputation.Get(key) == "confirmed_benign" then
                 all[#all+1] = {cat=cat, f=f}
             end
@@ -2046,7 +2103,7 @@ local function renderDetections()
     if #all == 0 then addRow("Detections", "ok", "No active detections"); return end
     for i = 1, math.min(60, #all) do
         local it = all[i]
-        local key = it.f.key or (it.cat .. "|" .. it.f.text)
+        local key = findingKey(it.cat, it.f)
         local rep = Reputation.Get(key)
         local base = Baseline[key]
         local tag = ""
@@ -2059,9 +2116,18 @@ local function renderDetections()
                         or UserInputService:IsKeyDown(Enum.KeyCode.RightShift)
                 end) == true
                 if shiftDown then
-                    Baseline[key] = not Baseline[key] or nil
-                    local finding = findingsIndex[key]
-                    if finding then applyFindingState(finding, key) end
+                    if Baseline[key] then
+                        Baseline[key] = nil
+                        local finding = findingsIndex[key]
+                        if finding then applyFindingState(finding, key) end
+                    elseif countKeys(Baseline) < MAX_BASELINE then
+                        Baseline[key] = true
+                        local finding = findingsIndex[key]
+                        if finding then applyFindingState(finding, key) end
+                    else
+                        titleLabel.Text = "  Anticheat Probe v7 — baseline limit reached; no change made"
+                        return
+                    end
                 else
                     local cur = Reputation.Get(key)
                     local nxt = cur == "unknown" and "suspect"
@@ -2076,9 +2142,7 @@ local function renderDetections()
     end
     addHeader("Detections", "Baseline controls")
     addRow("Detections", "info", "Shift-click any row to mark/unmark baseline (excluded from score).")
-    addRow("Detections", "info", string.format("Baseline count: %d", (function()
-        local c = 0 for _ in pairs(Baseline) do c = c + 1 end return c
-    end)()))
+    addRow("Detections", "info", string.format("Baseline count: %d", countKeys(Baseline)))
 end
 
 local function renderProbes()
@@ -2114,8 +2178,7 @@ local function renderLive()
     if #sorted == 0 then addRow("Live", "skip", "No remote calls observed"); return end
     for i = 1, math.min(20, #sorted) do
         local p = sorted[i]
-        local shapeCount = 0
-        for _ in pairs(p.shapes) do shapeCount = shapeCount + 1 end
+        local shapeCount = countKeys(p.shapes)
         local corrStr = ""
         for field, c in pairs(p.corr) do
             if c.total > 0 and c.matched / c.total >= 0.5 then
@@ -2135,6 +2198,7 @@ local function renderLive()
 end
 
 local function renderStealth()
+    runStealth()
     addHeader("Hook Checks", string.format("Local heuristics: %d/%d passed",
         Stealth.score, Stealth.total))
     if #Stealth.tests == 0 then
@@ -2170,7 +2234,7 @@ end
 local function renderFingerprint()
     addHeader("Fingerprint", "Candidate matches; coverage is not proof of identity")
     if #Fingerprint.matches == 0 then
-        addRow("Fingerprint", "skip", "No fingerprint matches yet — run Run All first")
+        addRow("Fingerprint", "skip", "No fingerprint matches yet")
         return
     end
     for _, m in ipairs(Fingerprint.matches) do
@@ -2204,6 +2268,11 @@ renderAll = function()
     renderStealth()
     renderTest()
     renderFingerprint()
+end
+
+local function reportFailure(label, err, suffix)
+    titleLabel.Text = "  Anticheat Probe v7 — " .. label .. (suffix and ("; " .. suffix) or "")
+    if type(warn) == "function" then pcall(warn, "Anticheat Probe " .. label .. ": " .. tostring(err)) end
 end
 
 -- ============================================================
@@ -2312,10 +2381,8 @@ local function runAutoProbes()
     titleLabel.Text = "  Anticheat Probe v7 — probing authorized test state..."
 
     local runOk, runErr = pcall(function()
-        local char = player.Character
-        local hum = char and char:FindFirstChildOfClass("Humanoid")
-        local hrp = char and char:FindFirstChild("HumanoidRootPart")
-        if not char or not hum or not hrp then
+        local char, _, hum = getCharacterParts()
+        if not char then
             table.insert(AutoProbe.results, {name="init", level="fail", msg="no character"})
             return
         end
@@ -2358,10 +2425,7 @@ local function runAutoProbes()
                 and ("  Anticheat Probe v7 — " .. detachReport)
                 or "  Anticheat Probe v7"
         else
-            titleLabel.Text = detachReport
-                and ("  Anticheat Probe v7 — probe display failed; " .. detachReport)
-                or "  Anticheat Probe v7 — probe display failed"
-            if type(warn) == "function" then pcall(warn, "Anticheat Probe probe display failed: " .. tostring(finishErr)) end
+            reportFailure("probe display failed", finishErr, detachReport)
         end
     end
 end
@@ -2379,7 +2443,7 @@ local probes = {
 }
 
 local function runAll()
-    if running or startupRunning or shutdownRequested then return end
+    if running or startupRunning or AutoProbe.running or shutdownRequested then return end
     running = true
     currentSession.scanComplete = false
     local scanOk = true
@@ -2411,8 +2475,7 @@ local function runAll()
     if finishOk then
         titleLabel.Text = "  Anticheat Probe v7"
     else
-        titleLabel.Text = "  Anticheat Probe v7 — scan display failed"
-        if type(warn) == "function" then pcall(warn, "Anticheat Probe scan display failed: " .. tostring(finishErr)) end
+        reportFailure("scan display failed", finishErr)
     end
 end
 
@@ -2543,6 +2606,7 @@ wipeBtn.MouseButton1Click:Connect(function()
     currentSession.findingCount = 0
     currentSession.scanComplete = false
     Profiler.remotes = {}; Profiler.states = {}; Profiler.lastState = nil
+    Profiler.remoteKinds = 0
     Profiler.errors, Profiler.renderErrors = 0, 0
     Outcomes.entries = {}; Outcomes.active = {}; AutoProbe.results = {}
     renderAll()
@@ -2624,8 +2688,7 @@ task.spawn(function()
     shutdownRequested = true
     AutoProbe.cancelRequested = true
     closePending = true
-    titleLabel.Text = "  Anticheat Probe v7 — startup failed; see executor error output"
-    if type(warn) == "function" then pcall(warn, "Anticheat Probe startup failed: " .. tostring(startupErr)) end
+    reportFailure("startup failed", startupErr, "see executor error output")
     task.spawn(function()
         while AutoProbe.running or running do task.wait(0.05) end
         if stopLive() then
