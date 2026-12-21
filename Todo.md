@@ -73,6 +73,15 @@
 - [x] Strengthen source tests: exact `persistLoad` failure returns, real fingerprint branch checks, narrower merge sections, literal push categories checked against `CATEGORIES`, duplicate key-builder count, and a `probe_` reference check in the helper analyzer.
 - [x] Document each executor API fallback and its missing-API message in README, and add source-contract tests for the fifth-round fixes.
 
+## Sixth-round fixes (judgement and round-trip audit)
+
+- [x] Bound the signal score to 0–100, ignore non-positive weights, keep `ok`/`skip` findings at weight zero, exclude baseline rows from both score and flagged counts in Overview, label the header "Signal score" (zero band "No scored signals"), and reuse one score value in JSON export.
+- [x] Replace the baseline hint's "cosmetic" wording, add source-contract checks that recommendation generation and rendering never use safety, detection, or rule-avoidance claims, and state the score's limits in README and on the Recs tab.
+- [x] Make fingerprint evidence read only flagged findings that are not baseline or confirmed benign, match remote markers against remote names, script markers against script names, source markers against recorded source keywords, and global markers against `getgenv` globals; fix markers that could never be recorded by the scanner, make movement and validator candidates match real scanner keywords, and pick the best high or medium candidate without letting a 1/1 match block a qualifying medium match.
+- [x] Bound the per-call Live hook path: remove growing `callTimes` and `states` history, cache the suspicious-remote set and rebuild it only when findings change, bump `findingsVersion` on finding updates and Wipe, and cap concurrent outcome monitors at 16.
+- [x] Keep round-trip fields within loader limits at write time (account, executor fields, sUNC text, kick message, reputation reason, ended timestamp, finding session/account lists), cap in-memory session lists, evict unweighted rows first when a category is full, and refuse to save a snapshot above 2 MiB.
+- [x] Add round-6 source-contract tests for score bounds, recommendation wording, fingerprint evidence and marker reachability, round-trip clamps and size guard, eviction preference, and bounded hook paths.
+
 ## Runtime validation still needed
 
 - [ ] In an authorized Roblox test place, verify Live attaches only after clicking, pauses by detaching, and handles a changed `__namecall` entry without overwriting it.
