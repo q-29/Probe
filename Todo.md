@@ -29,6 +29,18 @@
 - [x] Require a real GUI parent before using the `gethui()` result.
 - [x] Add source-contract checks for controls, no-network behavior, merge caps/rules, Wipe/Close ordering, Probe cleanup, and Live lifecycle.
 
+## Second-round fixes (source review)
+
+- [x] Require the `getrawmetatable`/`setreadonly` compatibility check to relock the metatable; a failed relock now reports the feature as failed instead of "metatable control".
+- [x] Guard the sUNC `getfenv` lookup so a missing or throwing `getfenv` cannot abort startup.
+- [x] Split `mergeLoaded` into session, finding, preference, and outcome helpers; reject empty keys, texts, and remote names, cap restored reputation and baseline at 2,000 entries each, and count a merged finding only when it was actually merged or stored.
+- [x] Wrap each outcome monitor loop in `pcall` so an error still clears the active entry and skips saving partial consequences; avoid indexing a missing `PlayerGui` in the character snapshot.
+- [x] Bound profiler shape keys, shape text, distinct shapes, and distinct callers per remote; show render errors in the Live row and reset profiler error counts on Wipe.
+- [x] Block Run All and Probe while startup is running, start the first scan only after the startup flag clears, wrap the scan loop and post-probe display so a crash cannot leave a busy flag set or fail silently, report failed startup, scan, or probe display with a warning, and list every Wipe cleanup issue together.
+- [x] Require the probe target to still be the character's current Humanoid before setup and before restore; mark detach failed when a hook assignment and the metatable relock both fail; use the single "Close anyway and reload the client" detach-failure message.
+- [x] Match Detections reputation and baseline keys to each finding's stored key.
+- [x] Add source-contract tests for the second-round fixes.
+
 ## Runtime validation still needed
 
 - [ ] In an authorized Roblox test place, verify Live attaches only after clicking, pauses by detaching, and handles a changed `__namecall` entry without overwriting it.
