@@ -14,6 +14,8 @@ local player = Players.LocalPlayer
 local SCHEMA = 8
 local LEGACY_SCHEMA = 7
 local MAX_SESSIONS = 60
+local MAX_REPUTATION = 2000
+local MAX_BASELINE = 2000
 local function safe(fn, ...)
     local ok, result = pcall(fn, ...)
     if ok then return result end
@@ -137,7 +139,8 @@ local function runCompat()
             local mt = safe(getrawmt, game)
             if type(mt) ~= "table" then return false, "no game mt" end
             if not pcall(setreadonly, mt, false) then return false, "unlock failed" end
-            pcall(setreadonly, mt, true)
+            local relocked = pcall(setreadonly, mt, true)
+            if not relocked then return false, "relock failed" end
             return true, "metatable control"
         end},
         {"hookfunction", "hook", 4, function()
@@ -259,11 +262,17 @@ local function runSUNC()
         "listfiles","getcustomasset","request","http_request","setclipboard",
         "setfpscap","getthreadidentity","setthreadidentity","Drawing",
     }
+    local env = type(getfenv) == "function" and safe(getfenv) or nil
+    if type(env) ~= "table" then env = nil end
+    local globals = type(_G) == "table" and _G or {}
     sUNC.present = {}; sUNC.missing = {}
     for _, n in ipairs(names) do
         local ok = false
         if n == "Drawing" then ok = type(Drawing) == "table"
-        else ok = type((getfenv and getfenv()[n]) or _G[n]) == "function" end
+        else
+            local value = env and env[n] or globals[n]
+            ok = type(value) == "function"
+        end
         if ok then table.insert(sUNC.present, n)
         else table.insert(sUNC.missing, n) end
     end
@@ -725,152 +734,174 @@ local function appendUnique(target, items, maxItems)
     end
 end
 
-local function mergeLoaded(loaded)
-    if type(loaded) ~= "table" or (loaded.schema ~= SCHEMA and loaded.schema ~= LEGACY_SCHEMA)
-       or loaded.placeId ~= game.PlaceId then
-        return 0, 0
-    end
-    local merged, sess = 0, 0
+local function mergeLoadedSessions(loaded)
+    local sess = 0
     local seenSessions = {}
     for _, existing in ipairs(sessionHistory) do seenSessions[existing.id] = true end
-    if type(loaded.sessions) == "table" then
-        local first = math.max(1, #loaded.sessions - (MAX_SESSIONS - 1) + 1)
-        for i = first, #loaded.sessions do
-            local s = loaded.sessions[i]
-            if type(s) == "table" and type(s.id) == "string" and #s.id > 0 and #s.id <= 128
-               and s.id ~= sessionId and not seenSessions[s.id] then
-                local savedSession = {
-                    id=s.id,
-                    account=type(s.account) == "string" and s.account:sub(1, 64) or "?",
-                    userId=isFiniteNumber(s.userId) and s.userId or nil,
-                    placeId=game.PlaceId,
-                    started=savedNumber(s.started, os.time(), 0, 4102444800),
-                    executor=type(s.executor) == "string" and s.executor:sub(1, 100) or "Unknown",
-                    executorVersion=type(s.executorVersion) == "string" and s.executorVersion:sub(1, 100) or "?",
-                    os=type(s.os) == "string" and s.os:sub(1, 100) or "unknown",
-                    compatScore=savedNumber(s.compatScore, 0, 0, 100),
-                    sUNC=type(s.sUNC) == "string" and s.sUNC:sub(1, 32) or "?",
-                    findingCount=savedNumber(s.findingCount, 0, 0, 10000),
-                    scanComplete=s.scanComplete == true,
-                    endReason=type(s.endReason) == "string" and s.endReason:sub(1, 100) or nil,
-                    ended=isFiniteNumber(s.ended) and s.ended or nil,
-                    kickMessage=type(s.kickMessage) == "string" and s.kickMessage:sub(1, 500) or nil,
-                    findingsByKey={},
-                }
-                if not savedSession.endReason and not savedSession.ended then savedSession.endReason = "unknown" end
-                if type(s.findingsByKey) == "table" then
-                    local copied = 0
-                    for key, value in pairs(s.findingsByKey) do
-                        if copied >= 2000 then break end
-                        if type(key) == "string" and #key <= 4096 and type(value) == "table"
-                           and type(value.text) == "string" and #value.text <= 2048
-                           and type(value.category) == "string" and findings[value.category] then
-                            local level = SEV[value.level] and value.level or "info"
-                            savedSession.findingsByKey[key] = {
-                                level=level,
-                                weight=savedNumber(value.weight, 0, 0, 10000),
-                                category=value.category,
-                                text=value.text,
-                            }
-                            copied = copied + 1
-                        end
+    if type(loaded.sessions) ~= "table" then return sess end
+    local first = math.max(1, #loaded.sessions - (MAX_SESSIONS - 1) + 1)
+    for i = first, #loaded.sessions do
+        local s = loaded.sessions[i]
+        if type(s) == "table" and type(s.id) == "string" and #s.id > 0 and #s.id <= 128
+           and s.id ~= sessionId and not seenSessions[s.id] then
+            local savedSession = {
+                id=s.id,
+                account=type(s.account) == "string" and s.account:sub(1, 64) or "?",
+                userId=isFiniteNumber(s.userId) and s.userId or nil,
+                placeId=game.PlaceId,
+                started=savedNumber(s.started, os.time(), 0, 4102444800),
+                executor=type(s.executor) == "string" and s.executor:sub(1, 100) or "Unknown",
+                executorVersion=type(s.executorVersion) == "string" and s.executorVersion:sub(1, 100) or "?",
+                os=type(s.os) == "string" and s.os:sub(1, 100) or "unknown",
+                compatScore=savedNumber(s.compatScore, 0, 0, 100),
+                sUNC=type(s.sUNC) == "string" and s.sUNC:sub(1, 32) or "?",
+                findingCount=savedNumber(s.findingCount, 0, 0, 10000),
+                scanComplete=s.scanComplete == true,
+                endReason=type(s.endReason) == "string" and s.endReason:sub(1, 100) or nil,
+                ended=isFiniteNumber(s.ended) and s.ended or nil,
+                kickMessage=type(s.kickMessage) == "string" and s.kickMessage:sub(1, 500) or nil,
+                findingsByKey={},
+            }
+            if not savedSession.endReason and not savedSession.ended then savedSession.endReason = "unknown" end
+            if type(s.findingsByKey) == "table" then
+                local copied = 0
+                for key, value in pairs(s.findingsByKey) do
+                    if copied >= 2000 then break end
+                    if type(key) == "string" and #key > 0 and #key <= 4096 and type(value) == "table"
+                       and type(value.text) == "string" and #value.text > 0 and #value.text <= 2048
+                       and type(value.category) == "string" and findings[value.category] then
+                        local level = SEV[value.level] and value.level or "info"
+                        savedSession.findingsByKey[key] = {
+                            level=level,
+                            weight=savedNumber(value.weight, 0, 0, 10000),
+                            category=value.category,
+                            text=value.text,
+                        }
+                        copied = copied + 1
                     end
                 end
-                table.insert(sessionHistory, savedSession)
-                seenSessions[s.id] = true
-                sess = sess + 1
             end
+            table.insert(sessionHistory, savedSession)
+            seenSessions[s.id] = true
+            sess = sess + 1
         end
     end
+    return sess
+end
 
-    if type(loaded.findings) == "table" then
-        for _, cat in ipairs(CATEGORIES) do
-            local list = loaded.findings[cat]
-            if type(list) == "table" then
-                local startIndex = math.max(1, #list - 499)
-                for i = startIndex, #list do
-                    local e = list[i]
-                    if type(e) == "table" and type(e.text) == "string" and #e.text <= 2048 then
-                        local key = cat .. "|" .. e.text
-                        local rawLevel = SEV[e.rawLevel] and e.rawLevel or (SEV[e.level] and e.level or "info")
-                        local rawWeight = savedNumber(e.rawWeight, savedNumber(e.weight, 0, 0, 10000), 0, 10000)
-                        local count = math.floor(savedNumber(e.count, 1, 1, 1000000))
-                        local ex = findingsIndex[key]
-                        if ex then
-                            ex.count = math.min(1000000, (ex.count or 1) + count - 1)
-                            local firstSeen = savedNumber(e.firstSeen, ex.firstSeen, 0, 4102444800)
-                            local lastSeen = savedNumber(e.lastSeen, ex.lastSeen, 0, 4102444800)
-                            ex.firstSeen = math.min(ex.firstSeen or firstSeen, firstSeen)
-                            ex.lastSeen = math.max(ex.lastSeen or lastSeen, lastSeen)
-                            ex.rawWeight = math.max(ex.rawWeight or 0, rawWeight)
-                            if (SEV[rawLevel] or 0) > (SEV[ex.rawLevel] or 0) then ex.rawLevel = rawLevel end
-                            ex.sessions = ex.sessions or {}
-                            appendUnique(ex.sessions, savedStringList(e.sessions, 60, 128), 60)
-                            ex.accounts = ex.accounts or {}
-                            appendUnique(ex.accounts, savedStringList(e.accounts, 60, 64), 60)
-                            ex.remoteName = ex.remoteName or (type(e.remoteName) == "string" and e.remoteName:sub(1, 255) or nil)
-                            ex.scriptPath = ex.scriptPath or (type(e.scriptPath) == "string" and e.scriptPath:sub(1, 1024) or nil)
-                        elseif #findings[cat] < 500 then
-                            local entry = {
-                                key=key, level=rawLevel, weight=rawWeight,
-                                rawLevel=rawLevel, rawWeight=rawWeight, text=e.text,
-                                firstSeen=savedNumber(e.firstSeen, os.time(), 0, 4102444800),
-                                lastSeen=savedNumber(e.lastSeen, os.time(), 0, 4102444800),
-                                count=count,
-                                sessions=savedStringList(e.sessions, 60, 128),
-                                accounts=savedStringList(e.accounts, 60, 64),
-                                remoteName=type(e.remoteName) == "string" and e.remoteName:sub(1, 255) or nil,
-                                scriptPath=type(e.scriptPath) == "string" and e.scriptPath:sub(1, 1024) or nil,
-                            }
-                            findingsIndex[key] = entry
-                            table.insert(findings[cat], entry)
-                        end
+local function mergeLoadedFindings(loaded)
+    local merged = 0
+    if type(loaded.findings) ~= "table" then return merged end
+    for _, cat in ipairs(CATEGORIES) do
+        local list = loaded.findings[cat]
+        if type(list) == "table" then
+            local startIndex = math.max(1, #list - 499)
+            for i = startIndex, #list do
+                local e = list[i]
+                if type(e) == "table" and type(e.text) == "string" and #e.text > 0 and #e.text <= 2048 then
+                    local key = cat .. "|" .. e.text
+                    local rawLevel = SEV[e.rawLevel] and e.rawLevel or (SEV[e.level] and e.level or "info")
+                    local rawWeight = savedNumber(e.rawWeight, savedNumber(e.weight, 0, 0, 10000), 0, 10000)
+                    local count = math.floor(savedNumber(e.count, 1, 1, 1000000))
+                    local ex = findingsIndex[key]
+                    if ex then
+                        ex.count = math.min(1000000, (ex.count or 1) + count - 1)
+                        local firstSeen = savedNumber(e.firstSeen, ex.firstSeen, 0, 4102444800)
+                        local lastSeen = savedNumber(e.lastSeen, ex.lastSeen, 0, 4102444800)
+                        ex.firstSeen = math.min(ex.firstSeen or firstSeen, firstSeen)
+                        ex.lastSeen = math.max(ex.lastSeen or lastSeen, lastSeen)
+                        ex.rawWeight = math.max(ex.rawWeight or 0, rawWeight)
+                        if (SEV[rawLevel] or 0) > (SEV[ex.rawLevel] or 0) then ex.rawLevel = rawLevel end
+                        ex.sessions = ex.sessions or {}
+                        appendUnique(ex.sessions, savedStringList(e.sessions, 60, 128), 60)
+                        ex.accounts = ex.accounts or {}
+                        appendUnique(ex.accounts, savedStringList(e.accounts, 60, 64), 60)
+                        ex.remoteName = ex.remoteName or (type(e.remoteName) == "string" and e.remoteName:sub(1, 255) or nil)
+                        ex.scriptPath = ex.scriptPath or (type(e.scriptPath) == "string" and e.scriptPath:sub(1, 1024) or nil)
+                        merged = merged + 1
+                    elseif #findings[cat] < 500 then
+                        local entry = {
+                            key=key, level=rawLevel, weight=rawWeight,
+                            rawLevel=rawLevel, rawWeight=rawWeight, text=e.text,
+                            firstSeen=savedNumber(e.firstSeen, os.time(), 0, 4102444800),
+                            lastSeen=savedNumber(e.lastSeen, os.time(), 0, 4102444800),
+                            count=count,
+                            sessions=savedStringList(e.sessions, 60, 128),
+                            accounts=savedStringList(e.accounts, 60, 64),
+                            remoteName=type(e.remoteName) == "string" and e.remoteName:sub(1, 255) or nil,
+                            scriptPath=type(e.scriptPath) == "string" and e.scriptPath:sub(1, 1024) or nil,
+                        }
+                        findingsIndex[key] = entry
+                        table.insert(findings[cat], entry)
                         merged = merged + 1
                     end
                 end
             end
         end
     end
+    return merged
+end
 
+local function mergeLoadedPrefs(loaded)
     if type(loaded.reputation) == "table" then
+        local count = 0
         for key, value in pairs(loaded.reputation) do
-            if type(key) == "string" and #key <= 4096 and type(value) == "table"
+            if count >= MAX_REPUTATION then break end
+            if type(key) == "string" and #key > 0 and #key <= 4096 and type(value) == "table"
                and (value.class == "suspect" or value.class == "confirmed_ac" or value.class == "confirmed_benign") then
                 Reputation.entries[key] = {
                     class=value.class,
                     reason=type(value.reason) == "string" and value.reason:sub(1, 500) or "",
                     setAt=savedNumber(value.setAt, os.time(), 0, 4102444800),
                 }
+                count = count + 1
             end
         end
     end
     if type(loaded.baseline) == "table" then
+        local count = 0
         for key, value in pairs(loaded.baseline) do
-            if type(key) == "string" and #key <= 4096 and value == true then Baseline[key] = true end
+            if count >= MAX_BASELINE then break end
+            if type(key) == "string" and #key > 0 and #key <= 4096 and value == true then
+                Baseline[key] = true
+                count = count + 1
+            end
         end
     end
+end
+
+local function mergeLoadedOutcomes(loaded)
+    if type(loaded.outcomes) ~= "table" or not Outcomes then return end
+    local first = math.max(1, #loaded.outcomes - Outcomes.MAX + 1)
+    for i = first, #loaded.outcomes do
+        local outcome = loaded.outcomes[i]
+        if type(outcome) == "table" and type(outcome.remote) == "string"
+           and #outcome.remote > 0 and #outcome.remote <= 255 and type(outcome.consequences) == "table" then
+            local consequences = savedStringList(outcome.consequences, 16, 300)
+            if #consequences > 0 then
+                table.insert(Outcomes.entries, {
+                    remote=outcome.remote,
+                    at=savedNumber(outcome.at, os.time(), 0, 4102444800),
+                    consequences=consequences,
+                })
+            end
+        end
+    end
+    while #Outcomes.entries > Outcomes.MAX do table.remove(Outcomes.entries, 1) end
+end
+
+local function mergeLoaded(loaded)
+    if type(loaded) ~= "table" or (loaded.schema ~= SCHEMA and loaded.schema ~= LEGACY_SCHEMA)
+       or loaded.placeId ~= game.PlaceId then
+        return 0, 0
+    end
+    local sess = mergeLoadedSessions(loaded)
+    local merged = mergeLoadedFindings(loaded)
+    mergeLoadedPrefs(loaded)
     for _, cat in ipairs(CATEGORIES) do
         for _, entry in ipairs(findings[cat]) do applyFindingState(entry, entry.key) end
     end
-
-    if type(loaded.outcomes) == "table" and Outcomes then
-        local first = math.max(1, #loaded.outcomes - Outcomes.MAX + 1)
-        for i = first, #loaded.outcomes do
-            local outcome = loaded.outcomes[i]
-            if type(outcome) == "table" and type(outcome.remote) == "string"
-               and #outcome.remote <= 255 and type(outcome.consequences) == "table" then
-                local consequences = savedStringList(outcome.consequences, 16, 300)
-                if #consequences > 0 then
-                    table.insert(Outcomes.entries, {
-                        remote=outcome.remote,
-                        at=savedNumber(outcome.at, os.time(), 0, 4102444800),
-                        consequences=consequences,
-                    })
-                end
-            end
-        end
-        while #Outcomes.entries > Outcomes.MAX do table.remove(Outcomes.entries, 1) end
-    end
+    mergeLoadedOutcomes(loaded)
     return merged, sess
 end
 
@@ -878,7 +909,7 @@ end
 -- Client-visible changes observed near name-matched calls; timing does not establish cause.
 -- ============================================================
 Outcomes = {
-    entries = {},  -- array of {remote, at, deltas...}
+    entries = {},  -- array of {remote, at, consequences}
     active = {},   -- remoteName -> {startT, baseline, generation}
     generation = 0,
     monitorSeconds = 4,
@@ -913,7 +944,10 @@ local function getCharSnapshot()
             for _, c in ipairs(char:GetChildren()) do if c:IsA("Tool") then table.insert(t, c.Name) end end
             return t
         end)(),
-        guiCount = player:FindFirstChild("PlayerGui") and #player.PlayerGui:GetChildren() or 0,
+        guiCount = (function()
+            local pg = player:FindFirstChild("PlayerGui")
+            return pg and #pg:GetChildren() or 0
+        end)(),
     }
 end
 
@@ -927,40 +961,42 @@ function Outcomes.startMonitor(remoteName)
     task.spawn(function()
         local start = os.clock()
         local consequences = {}
-        while os.clock() - start < Outcomes.monitorSeconds
-           and not shutdownRequested and generation == Outcomes.generation do
-            task.wait(0.2)
-            if shutdownRequested or generation ~= Outcomes.generation then break end
-            local cur = getCharSnapshot()
-            if not cur then
-                table.insert(consequences, "character removed")
-                break
+        local loopOk = pcall(function()
+            while os.clock() - start < Outcomes.monitorSeconds
+               and not shutdownRequested and generation == Outcomes.generation do
+                task.wait(0.2)
+                if shutdownRequested or generation ~= Outcomes.generation then break end
+                local cur = getCharSnapshot()
+                if not cur then
+                    table.insert(consequences, "character removed")
+                    break
+                end
+                if (cur.pos - base.pos).Magnitude > 15 and not table.find(consequences, "teleported") then
+                    table.insert(consequences, string.format("teleported %.1f studs", (cur.pos - base.pos).Magnitude))
+                end
+                if math.abs(cur.ws - base.ws) > 0.5 and not table.find(consequences, "walkSpeed changed") then
+                    table.insert(consequences, string.format("WalkSpeed %s→%s", base.ws, cur.ws))
+                end
+                if math.abs(cur.jp - base.jp) > 0.5 and not table.find(consequences, "jumpPower changed") then
+                    table.insert(consequences, string.format("JumpPower %s→%s", base.jp, cur.jp))
+                end
+                if math.abs(cur.hh - base.hh) > 0.5 and not table.find(consequences, "hipHeight changed") then
+                    table.insert(consequences, string.format("HipHeight %s→%s", base.hh, cur.hh))
+                end
+                if cur.hp < base.hp - 1 and not table.find(consequences, "health dropped") then
+                    table.insert(consequences, string.format("health %s→%s", base.hp, cur.hp))
+                end
+                if #cur.tools < #base.tools and not table.find(consequences, "tool removed") then
+                    table.insert(consequences, "tool removed")
+                end
+                if cur.guiCount ~= base.guiCount and not table.find(consequences, "gui changed") then
+                    table.insert(consequences, string.format("PlayerGui %d→%d", base.guiCount, cur.guiCount))
+                end
             end
-            if (cur.pos - base.pos).Magnitude > 15 and not table.find(consequences, "teleported") then
-                table.insert(consequences, string.format("teleported %.1f studs", (cur.pos - base.pos).Magnitude))
-            end
-            if math.abs(cur.ws - base.ws) > 0.5 and not table.find(consequences, "walkSpeed changed") then
-                table.insert(consequences, string.format("WalkSpeed %s→%s", base.ws, cur.ws))
-            end
-            if math.abs(cur.jp - base.jp) > 0.5 and not table.find(consequences, "jumpPower changed") then
-                table.insert(consequences, string.format("JumpPower %s→%s", base.jp, cur.jp))
-            end
-            if math.abs(cur.hh - base.hh) > 0.5 and not table.find(consequences, "hipHeight changed") then
-                table.insert(consequences, string.format("HipHeight %s→%s", base.hh, cur.hh))
-            end
-            if cur.hp < base.hp - 1 and not table.find(consequences, "health dropped") then
-                table.insert(consequences, string.format("health %s→%s", base.hp, cur.hp))
-            end
-            if #cur.tools < #base.tools and not table.find(consequences, "tool removed") then
-                table.insert(consequences, "tool removed")
-            end
-            if cur.guiCount ~= base.guiCount and not table.find(consequences, "gui changed") then
-                table.insert(consequences, string.format("PlayerGui %d→%d", base.guiCount, cur.guiCount))
-            end
-        end
+        end)
         local active = Outcomes.active[remoteName]
         if active and active.generation == generation then Outcomes.active[remoteName] = nil end
-        if #consequences > 0 and not shutdownRequested and generation == Outcomes.generation then
+        if loopOk and #consequences > 0 and not shutdownRequested and generation == Outcomes.generation then
             table.insert(Outcomes.entries, {
                 remote = remoteName, at = os.time(),
                 consequences = consequences,
@@ -973,12 +1009,12 @@ function Outcomes.startMonitor(remoteName)
 end
 
 -- ============================================================
--- Behavioral profiler (condensed from v6, with outcome integration)
+-- Behavioral profiler (Live observation; timing is not causation)
 -- ============================================================
 local Profiler = {
     window = 60, stateWindow = 200,
     remotes = {}, states = {}, lastState = nil, installed = false, active = false,
-    detachFailed = false, hook = nil, original = nil, errors = 0,
+    detachFailed = false, hook = nil, original = nil, errors = 0, renderErrors = 0,
 }
 
 local function getState()
@@ -1014,36 +1050,58 @@ end
 
 local function argShape(args)
     local parts = {}
-    for i = 1, #args do
+    local count = args.n or #args
+    for i = 1, count do
         local v = args[i]; local t = typeof(v)
         if t == "table" then
             local ks = {}
-            for k in pairs(v) do table.insert(ks, tostring(k)) end
-            table.sort(ks); parts[i] = "{" .. table.concat(ks, ",") .. "}"
+            local truncated = false
+            for k in pairs(v) do
+                if #ks >= 12 then truncated = true; break end
+                table.insert(ks, tostring(k):sub(1, 32))
+            end
+            table.sort(ks)
+            if truncated then ks[#ks+1] = "..." end
+            parts[i] = "{" .. table.concat(ks, ",") .. "}"
         elseif t == "Instance" then parts[i] = "I:" .. v.ClassName
         else parts[i] = t end
     end
-    return table.concat(parts, "|")
+    local shape = table.concat(parts, "|")
+    if #shape > 400 then shape = shape:sub(1, 400) .. "..." end
+    return shape
 end
 
 local function recordCall(remoteName, method, args, caller)
     local p = Profiler.remotes[remoteName]
     if not p then
         p = {name=remoteName, calls=0, firstSeen=os.clock(), lastSeen=os.clock(),
-             shapes={}, callTimes={}, corr={}, callers={}, suspicious=false}
+             shapes={}, shapeKinds=0, callTimes={}, corr={}, callers={}, callerKinds=0, suspicious=false}
         Profiler.remotes[remoteName] = p
     end
     p.calls = p.calls + 1
     p.lastSeen = os.clock()
     local shape = argShape(args)
-    p.shapes[shape] = (p.shapes[shape] or 0) + 1
+    if p.shapes[shape] then
+        p.shapes[shape] = p.shapes[shape] + 1
+    elseif p.shapeKinds < 64 then
+        p.shapes[shape] = 1
+        p.shapeKinds = p.shapeKinds + 1
+    else
+        local other = "(other shapes)"
+        p.shapes[other] = (p.shapes[other] or 0) + 1
+    end
     table.insert(p.callTimes, os.clock())
     while #p.callTimes > 0 and p.callTimes[1] < os.clock() - Profiler.window do
         table.remove(p.callTimes, 1)
     end
     if caller and caller.path then
-        local key = caller.path .. ":" .. caller.line
-        p.callers[key] = (p.callers[key] or 0) + 1
+        local key = (caller.path .. ":" .. caller.line):sub(1, 300)
+        if p.callers[key] then
+            p.callers[key] = p.callers[key] + 1
+        elseif p.callerKinds < 64 then
+            p.callers[key] = 1
+            p.callerKinds = p.callerKinds + 1
+        end
     end
     -- Check if this is a known suspicious remote — if so, start outcome monitor
     local isSuspicious = false
@@ -1117,7 +1175,10 @@ local function installProfilerHook()
     if not unlocked then return end
     local assigned = pcall(function() mt.__namecall = hook end)
     local relocked = pcall(setreadonly, mt, true)
-    if not assigned then return end
+    if not assigned then
+        if not relocked then Profiler.detachFailed = true end
+        return
+    end
     Profiler.hook, Profiler.original = hook, old
     if not relocked then
         -- Never leave a failed relock unreported: try to roll back, otherwise mark cleanup failed.
@@ -1196,7 +1257,7 @@ local function classifyArch()
 end
 
 -- ============================================================
--- NEW: Recommendation engine
+-- Recommendation engine
 -- ============================================================
 local Recommendations = {items = {}}
 
@@ -1282,7 +1343,7 @@ local function generateRecommendations()
 end
 
 -- ============================================================
--- Probes (condensed from v6)
+-- Local scan probes (read-only)
 -- ============================================================
 local function pathOf(inst)
     local p, cur, g = {}, inst, 0
@@ -1985,7 +2046,7 @@ local function renderDetections()
     if #all == 0 then addRow("Detections", "ok", "No active detections"); return end
     for i = 1, math.min(60, #all) do
         local it = all[i]
-        local key = it.cat .. "|" .. it.f.text
+        local key = it.f.key or (it.cat .. "|" .. it.f.text)
         local rep = Reputation.Get(key)
         local base = Baseline[key]
         local tag = ""
@@ -2041,8 +2102,12 @@ local function renderLive()
     addHeader("Live", "Behavioral profiles + callstack")
     local hookStatus = Profiler.detachFailed and "detach failed; observer inactive"
         or (Profiler.installed and "attached" or "not installed")
-    addRow("Live", "info", string.format("Hook: %s · recording: %s · profiler errors: %d",
-        hookStatus, Profiler.active and "on" or "paused", Profiler.errors))
+    local errorText = string.format("profiler errors: %d", Profiler.errors)
+    if Profiler.renderErrors > 0 then
+        errorText = errorText .. string.format(" · render errors: %d", Profiler.renderErrors)
+    end
+    addRow("Live", "info", string.format("Hook: %s · recording: %s · %s",
+        hookStatus, Profiler.active and "on" or "paused", errorText))
     local sorted = {}
     for _, p in pairs(Profiler.remotes) do if p.calls >= 1 then sorted[#sorted+1] = p end end
     table.sort(sorted, function(a, b) return a.calls > b.calls end)
@@ -2211,7 +2276,8 @@ end
 local function runPropertyProbe(name, char, target, property, transform, waitSec)
     local original, probeValue, applied
     return probeOne(name, function()
-        if not char.Parent or player.Character ~= char or target.Parent ~= char then
+        if not char.Parent or player.Character ~= char or target.Parent ~= char
+           or char:FindFirstChildOfClass("Humanoid") ~= target then
             error("character changed before probe")
         end
         original = target[property]
@@ -2220,7 +2286,8 @@ local function runPropertyProbe(name, char, target, property, transform, waitSec
         applied = true
     end, function()
         if not applied then return true end
-        if not char.Parent or player.Character ~= char or target.Parent ~= char then
+        if not char.Parent or player.Character ~= char or target.Parent ~= char
+           or char:FindFirstChildOfClass("Humanoid") ~= target then
             return true, "character changed; old object left untouched"
         end
         local readOk, current = pcall(function() return target[property] end)
@@ -2282,11 +2349,20 @@ local function runAutoProbes()
     end
     AutoProbe.autoLive = false
     if not shutdownRequested then
-        saveNow()
-        renderAll()
-        titleLabel.Text = detachReport
-            and ("  Anticheat Probe v7 — " .. detachReport)
-            or "  Anticheat Probe v7"
+        local finishOk, finishErr = pcall(function()
+            saveNow()
+            renderAll()
+        end)
+        if finishOk then
+            titleLabel.Text = detachReport
+                and ("  Anticheat Probe v7 — " .. detachReport)
+                or "  Anticheat Probe v7"
+        else
+            titleLabel.Text = detachReport
+                and ("  Anticheat Probe v7 — probe display failed; " .. detachReport)
+                or "  Anticheat Probe v7 — probe display failed"
+            if type(warn) == "function" then pcall(warn, "Anticheat Probe probe display failed: " .. tostring(finishErr)) end
+        end
     end
 end
 
@@ -2303,28 +2379,41 @@ local probes = {
 }
 
 local function runAll()
-    if running or shutdownRequested then return end
+    if running or startupRunning or shutdownRequested then return end
     running = true
     currentSession.scanComplete = false
     local scanOk = true
-    for i, p in ipairs(probes) do
-        if shutdownRequested then scanOk = false; break end
-        titleLabel.Text = string.format("  Anticheat Probe v7 — %d/%d: %s", i, #probes, p[1])
-        local ok, err = pcall(p[2])
-        if not ok then
-            scanOk = false
-            push(p[1], "fail", 5, "Crashed: " .. tostring(err))
+    local loopOk, loopErr = pcall(function()
+        for i, p in ipairs(probes) do
+            if shutdownRequested then scanOk = false; break end
+            titleLabel.Text = string.format("  Anticheat Probe v7 — %d/%d: %s", i, #probes, p[1])
+            local ok, err = pcall(p[2])
+            if not ok then
+                scanOk = false
+                push(p[1], "fail", 5, "Crashed: " .. tostring(err))
+            end
+            saveNow()
+            task.wait()
         end
-        saveNow()
-        task.wait()
+    end)
+    if not loopOk then
+        scanOk = false
+        pcall(push, "runner", "fail", 5, "Scan loop crashed: " .. tostring(loopErr))
     end
     running = false
     currentSession.scanComplete = scanOk
     if shutdownRequested then return end
-    runStealth()
-    saveNow()
-    renderAll()
-    titleLabel.Text = "  Anticheat Probe v7"
+    local finishOk, finishErr = pcall(function()
+        runStealth()
+        saveNow()
+        renderAll()
+    end)
+    if finishOk then
+        titleLabel.Text = "  Anticheat Probe v7"
+    else
+        titleLabel.Text = "  Anticheat Probe v7 — scan display failed"
+        if type(warn) == "function" then pcall(warn, "Anticheat Probe scan display failed: " .. tostring(finishErr)) end
+    end
 end
 
 local function startLive()
@@ -2346,7 +2435,7 @@ local function startLive()
     task.spawn(function()
         while liveOn and generation == liveGeneration and not shutdownRequested do
             snapState()
-            renderAll()
+            if not pcall(renderAll) then Profiler.renderErrors = Profiler.renderErrors + 1 end
             task.wait(2)
         end
     end)
@@ -2367,7 +2456,7 @@ end
 runBtn.MouseButton1Click:Connect(runAll)
 local probeArmedUntil, probeArmToken = 0, 0
 probeBtn.MouseButton1Click:Connect(function()
-    if AutoProbe.running or shutdownRequested then return end
+    if AutoProbe.running or running or startupRunning or shutdownRequested then return end
     if os.clock() > probeArmedUntil then
         probeArmedUntil = os.clock() + 5
         probeArmToken = probeArmToken + 1
@@ -2454,13 +2543,15 @@ wipeBtn.MouseButton1Click:Connect(function()
     currentSession.findingCount = 0
     currentSession.scanComplete = false
     Profiler.remotes = {}; Profiler.states = {}; Profiler.lastState = nil
+    Profiler.errors, Profiler.renderErrors = 0, 0
     Outcomes.entries = {}; Outcomes.active = {}; AutoProbe.results = {}
     renderAll()
     wipeBtn.Text = fileDeleted and "Wiped" or "Memory only"
-    if not fileDeleted then
-        titleLabel.Text = "In-memory data cleared; saved file could not be deleted."
-    elseif not hookDetached then
-        titleLabel.Text = "History cleared; observer is inactive but could not be detached. Reload the client."
+    local issues = {}
+    if not fileDeleted then issues[#issues+1] = "saved file could not be deleted" end
+    if not hookDetached then issues[#issues+1] = "observer could not be detached; reload the client" end
+    if #issues > 0 then
+        titleLabel.Text = "In-memory data cleared; " .. table.concat(issues, "; ") .. "."
     end
     task.wait(1)
     if wipeBtn.Parent then wipeBtn.Text = "Wipe" end
@@ -2483,7 +2574,7 @@ closeBtn.MouseButton1Click:Connect(function()
         local detached = stopLive()
         if not detached then
             saveNow()
-            titleLabel.Text = "Could not detach the observer safely. Retry, or close anyway and reload the client."
+            titleLabel.Text = "Could not detach the observer safely. Close anyway and reload the client."
             closeBtn.Text = "Close anyway"
             closeAnywayAvailable = true
             closePending = false
@@ -2524,26 +2615,27 @@ task.spawn(function()
             titleLabel.Text = string.format("  Anticheat Probe v7 — resumed %d findings", merged)
             task.wait(2)
         end
-        if not shutdownRequested then task.spawn(runAll) end
     end)
     startupRunning = false
-    if not startupOk then
-        shutdownRequested = true
-        AutoProbe.cancelRequested = true
-        closePending = true
-        titleLabel.Text = "  Anticheat Probe v7 — startup failed; see executor error output"
-        if type(warn) == "function" then pcall(warn, "Anticheat Probe startup failed: " .. tostring(startupErr)) end
-        task.spawn(function()
-            while AutoProbe.running or running do task.wait(0.05) end
-            if stopLive() then
-                clearLoadedGuard()
-                screenGui:Destroy()
-            else
-                titleLabel.Text = "Startup failed; observer could not be detached. Reload the client."
-                closeBtn.Text = "Close anyway"
-                closeAnywayAvailable = true
-                closePending = false
-            end
-        end)
+    if startupOk then
+        if not shutdownRequested then task.spawn(runAll) end
+        return
     end
+    shutdownRequested = true
+    AutoProbe.cancelRequested = true
+    closePending = true
+    titleLabel.Text = "  Anticheat Probe v7 — startup failed; see executor error output"
+    if type(warn) == "function" then pcall(warn, "Anticheat Probe startup failed: " .. tostring(startupErr)) end
+    task.spawn(function()
+        while AutoProbe.running or running do task.wait(0.05) end
+        if stopLive() then
+            clearLoadedGuard()
+            screenGui:Destroy()
+        else
+            titleLabel.Text = "Startup failed; observer could not be detached. Reload the client."
+            closeBtn.Text = "Close anyway"
+            closeAnywayAvailable = true
+            closePending = false
+        end
+    end)
 end)
