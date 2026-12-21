@@ -1154,11 +1154,45 @@ end
 -- ============================================================
 -- 9. Behavioral profiler (Live observation; timing is not causation)
 -- ============================================================
+-- Live observer states: off, installing, on, pausing, paused, resuming, detaching, detach failed, closed.
+-- Allowed moves (all other moves are refused and warned):
+--   off -> installing, off -> closed
+--   installing -> on, installing -> off, installing -> detach failed
+--   on -> pausing
+--   pausing -> detaching
+--   paused -> resuming, paused -> closed
+--   resuming -> on, resuming -> paused, resuming -> detach failed
+--   detaching -> paused, detaching -> detach failed
+--   detach failed -> closed
+--   closed -> (terminal; no moves)
 local Profiler = {
-    remotes = {}, lastState = nil, installed = false, active = false,
-    detachFailed = false, hook = nil, original = nil, errors = 0, renderErrors = 0, remoteKinds = 0,
+    state = "off", remotes = {}, lastState = nil, installed = false, active = false,
+    detachFailed = false, hook = nil, original = nil, hookBusy = false, placeId = nil,
+    errors = 0, renderErrors = 0, remoteKinds = 0,
     suspiciousNames = {}, suspiciousVersion = -1,
 }
+local LIVE_MOVES = {
+    ["off"] = {installing=true, closed=true},
+    ["installing"] = {on=true, off=true, ["detach failed"]=true},
+    ["on"] = {pausing=true},
+    ["pausing"] = {detaching=true},
+    ["paused"] = {resuming=true, closed=true},
+    ["resuming"] = {on=true, paused=true, ["detach failed"]=true},
+    ["detaching"] = {paused=true, ["detach failed"]=true},
+    ["detach failed"] = {closed=true},
+    ["closed"] = {},
+}
+local function moveLiveState(nextState)
+    local allowed = LIVE_MOVES[Profiler.state]
+    if not allowed or not allowed[nextState] then
+        if type(warn) == "function" then
+            pcall(warn, "Anticheat Probe: refused Live state move " .. tostring(Profiler.state) .. " -> " .. tostring(nextState))
+        end
+        return false
+    end
+    Profiler.state = nextState
+    return true
+end
 
 local function getState()
     local char, hrp, hum = getCharacterParts()
@@ -1294,14 +1328,18 @@ local function callstackTrace()
 end
 
 local function installProfilerHook()
-    if Profiler.installed or Profiler.detachFailed or shutdownRequested then return end
-    if not features.getrawmetatable or not features.setreadonly or not hasNamecallMethod then return end
+    if Profiler.installed or Profiler.hook ~= nil or Profiler.detachFailed then return false, "unavailable" end
+    if Profiler.state ~= "installing" and Profiler.state ~= "resuming" then return false, "unavailable" end
+    if shutdownRequested then return false, "unavailable" end
+    if not features.getrawmetatable or not features.setreadonly or not hasNamecallMethod then return false, "unavailable" end
     local ok, mt = pcall(getrawmt, game)
-    if not ok or not mt then return end
+    if not ok or not mt then return false, "unavailable" end
     local old = mt.__namecall
-    if type(old) ~= "function" then return end
+    if type(old) ~= "function" then return false, "unavailable" end
     local hook = newcclosure(function(self, ...)
-        if Profiler.active then
+        -- One instrumentation pass per call; nested namecalls inside it pass straight through.
+        if Profiler.active and not Profiler.hookBusy then
+            Profiler.hookBusy = true
             local args = table.pack(...)
             local recorded = pcall(function()
                 local m = getnamecallmethod()
@@ -1316,17 +1354,19 @@ local function installProfilerHook()
                     saveNow()
                 end
             end)
+            Profiler.hookBusy = false
             if not recorded then Profiler.errors = Profiler.errors + 1 end
         end
+        -- Preserve the original method, arguments, errors, and return values exactly.
         return old(self, ...)
     end)
     local unlocked = pcall(setreadonly, mt, false)
-    if not unlocked then return end
+    if not unlocked then return false, "unavailable" end
     local assigned = pcall(function() mt.__namecall = hook end)
     local relocked = pcall(setreadonly, mt, true)
     if not assigned then
-        if not relocked then Profiler.detachFailed = true end
-        return
+        if not relocked then return false, "detach failed" end
+        return false, "unavailable"
     end
     Profiler.hook, Profiler.original = hook, old
     if not relocked then
@@ -1336,17 +1376,21 @@ local function installProfilerHook()
         local rollbackRelocked = pcall(setreadonly, mt, true)
         if rolledBack then
             Profiler.hook, Profiler.original = nil, nil
-            Profiler.installed, Profiler.detachFailed = false, not rollbackRelocked
-        else
-            Profiler.installed, Profiler.detachFailed = true, true
+            Profiler.installed = false
+            if rollbackRelocked then return false, "unavailable" end
+            return false, "detach failed"
         end
-        return
+        Profiler.installed = true
+        return false, "detach failed"
     end
     Profiler.installed, Profiler.detachFailed = true, false
+    Profiler.hookBusy = false
+    return true, "on"
 end
 
 local function detachProfilerHook()
     Profiler.active = false
+    Profiler.hookBusy = false
     if not Profiler.installed then return not Profiler.detachFailed end
     local ok, mt = pcall(getrawmt, game)
     if not ok or not mt or mt.__namecall ~= Profiler.hook then
@@ -1359,6 +1403,7 @@ local function detachProfilerHook()
     end
     local restored = pcall(function() mt.__namecall = Profiler.original end)
     local relocked = pcall(setreadonly, mt, true)
+    Profiler.placeId = nil
     if restored then
         Profiler.installed, Profiler.hook, Profiler.original = false, nil, nil
         Profiler.detachFailed = not relocked
@@ -1367,6 +1412,16 @@ local function detachProfilerHook()
     Profiler.detachFailed = true
     return false
 end
+
+local function onLiveCharacterChanged()
+    -- A respawn does not move the game metatable, so the observer stays as it is.
+    -- Reset the diff baseline and cancel in-flight outcome monitors to avoid cross-character noise.
+    Profiler.lastState = nil
+    Outcomes.generation = Outcomes.generation + 1
+    Outcomes.active = {}
+end
+pcall(function() player.CharacterAdded:Connect(onLiveCharacterChanged) end)
+pcall(function() player.CharacterRemoving:Connect(onLiveCharacterChanged) end)
 
 -- ============================================================
 -- 10. Architecture classifier
@@ -1786,18 +1841,33 @@ if not okP then
     end
 end
 
+local GUI_WIDTH, GUI_HEIGHT = 940, 680
 local main = Instance.new("Frame")
-main.Size = UDim2.new(0, 940, 0, 680)
-main.Position = UDim2.new(0.5, -470, 0.5, -340)
+main.Size = UDim2.new(0, GUI_WIDTH, 0, GUI_HEIGHT)
+main.AnchorPoint = Vector2.new(0.5, 0.5)
+main.Position = UDim2.new(0.5, 0, 0.5, 0)
 main.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
 main.BorderSizePixel = 0
 main.Active = true
 main.Draggable = true
 main.Parent = screenGui
 Instance.new("UICorner", main).CornerRadius = UDim.new(0, 8)
+local mainScale = Instance.new("UIScale")
+mainScale.Parent = main
+local function updateWindowScale()
+    local viewport = workspace and workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize
+        or Vector2.new(GUI_WIDTH, GUI_HEIGHT)
+    local scale = math.min(1, (viewport.X - 16) / GUI_WIDTH, (viewport.Y - 16) / GUI_HEIGHT)
+    mainScale.Scale = math.max(0.3, scale)
+end
+updateWindowScale()
+local viewportConn
+pcall(function()
+    viewportConn = workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(updateWindowScale)
+end)
 
 local titleBar = Instance.new("Frame")
-titleBar.Size = UDim2.new(1, 0, 0, 36)
+titleBar.Size = UDim2.new(1, 0, 0, 72)
 titleBar.BackgroundColor3 = Color3.fromRGB(28, 28, 34)
 titleBar.BorderSizePixel = 0
 titleBar.Parent = main
@@ -1805,28 +1875,32 @@ Instance.new("UICorner", titleBar).CornerRadius = UDim.new(0, 8)
 
 local titleLabel = Instance.new("TextLabel")
 titleLabel.Text = "  Anticheat Probe v7"
-titleLabel.Size = UDim2.new(1, -380, 1, 0)
+titleLabel.Size = UDim2.new(1, -16, 0, 48)
+titleLabel.Position = UDim2.new(0, 8, 0, 20)
 titleLabel.BackgroundTransparency = 1
 titleLabel.TextColor3 = Color3.fromRGB(230, 230, 235)
 titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+titleLabel.TextYAlignment = Enum.TextYAlignment.Top
+titleLabel.TextWrapped = true
 titleLabel.Font = Enum.Font.GothamBold
-titleLabel.TextSize = 14
+titleLabel.TextSize = 12
 titleLabel.Parent = titleBar
 
 local headerInfo = Instance.new("TextLabel")
 headerInfo.Text = ""
-headerInfo.Size = UDim2.new(0, 370, 1, 0)
-headerInfo.Position = UDim2.new(1, -375, 0, 0)
+headerInfo.Size = UDim2.new(1, -16, 0, 18)
+headerInfo.Position = UDim2.new(0, 8, 0, 2)
 headerInfo.BackgroundTransparency = 1
 headerInfo.TextColor3 = Color3.fromRGB(140, 160, 210)
 headerInfo.TextXAlignment = Enum.TextXAlignment.Right
+headerInfo.TextTruncate = Enum.TextTruncate.AtEnd
 headerInfo.Font = Enum.Font.Code
 headerInfo.TextSize = 11
 headerInfo.Parent = titleBar
 
 local summaryBar = Instance.new("Frame")
 summaryBar.Size = UDim2.new(1, -16, 0, 56)
-summaryBar.Position = UDim2.new(0, 8, 0, 42)
+summaryBar.Position = UDim2.new(0, 8, 0, 78)
 summaryBar.BackgroundColor3 = Color3.fromRGB(14, 14, 18)
 summaryBar.BorderSizePixel = 0
 summaryBar.Parent = main
@@ -1864,7 +1938,7 @@ archLabel.Parent = summaryBar
 
 local tabBar = Instance.new("Frame")
 tabBar.Size = UDim2.new(1, -16, 0, 30)
-tabBar.Position = UDim2.new(0, 8, 0, 104)
+tabBar.Position = UDim2.new(0, 8, 0, 140)
 tabBar.BackgroundTransparency = 1
 tabBar.Parent = main
 local tabLayout = Instance.new("UIListLayout")
@@ -1876,8 +1950,8 @@ local tabs = {"Recs","Overview","Changes","Outcomes","Detections","Probes","Live
 local tabButtons, tabContents = {}, {}
 
 local contentHolder = Instance.new("Frame")
-contentHolder.Size = UDim2.new(1, -16, 1, -236)
-contentHolder.Position = UDim2.new(0, 8, 0, 140)
+contentHolder.Size = UDim2.new(1, -16, 1, -272)
+contentHolder.Position = UDim2.new(0, 8, 0, 176)
 contentHolder.BackgroundTransparency = 1
 contentHolder.Parent = main
 
@@ -1979,10 +2053,20 @@ local function addHeader(tab, text)
     l.TextSize = 12
     l.Parent = h
 end
+local function rowHeightFor(text, hasMeta)
+    local limit = hasMeta and 64 or 78
+    local lines = 0
+    local value = tostring(text) .. "\n"
+    for line in value:gmatch("(.-)\n") do
+        lines = lines + math.max(1, math.ceil(#line / limit))
+    end
+    if lines < 1 then lines = 1 end
+    return math.max(20, lines * 15 + 5)
+end
 local function addRow(tab, level, text, meta, onClick)
     local info = levels[level] or levels.info
     local btn = Instance.new("TextButton")
-    btn.Size = UDim2.new(1, 0, 0, 20)
+    btn.Size = UDim2.new(1, 0, 0, rowHeightFor(text, meta ~= nil))
     btn.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
     btn.BorderSizePixel = 0
     btn.AutoButtonColor = onClick ~= nil
@@ -2010,7 +2094,7 @@ local function addRow(tab, level, text, meta, onClick)
     lbl.TextXAlignment = Enum.TextXAlignment.Left
     lbl.Font = Enum.Font.Code
     lbl.TextSize = 11
-    lbl.TextTruncate = Enum.TextTruncate.AtEnd
+    lbl.TextWrapped = true
     lbl.Parent = btn
 
     if meta then
@@ -2298,8 +2382,8 @@ local function renderLive()
     if Profiler.renderErrors > 0 then
         errorText = errorText .. string.format(" · render errors: %d", Profiler.renderErrors)
     end
-    addRow("Live", "info", string.format("Hook: %s · recording: %s · %s",
-        hookStatus, Profiler.active and "on" or "paused", errorText))
+    addRow("Live", "info", string.format("Hook: %s · state: %s · recording: %s · %s",
+        hookStatus, Profiler.state, Profiler.active and "on" or "paused", errorText))
     local sorted = {}
     for _, p in pairs(Profiler.remotes) do if p.calls >= 1 then sorted[#sorted+1] = p end end
     table.sort(sorted, function(a, b) return a.calls > b.calls end)
@@ -2314,8 +2398,8 @@ local function renderLive()
             end
         end
         addRow("Live", p.suspicious and "warn" or "info",
-            string.format("%-28s  calls=%d shapes=%d%s",
-                p.name:sub(1, 28), p.calls, shapeCount, corrStr))
+            string.format("%s  calls=%d shapes=%d%s",
+                p.name, p.calls, shapeCount, corrStr))
         local callers = {}
         for path, count in pairs(p.callers) do table.insert(callers, {path=path, count=count}) end
         table.sort(callers, function(a, b) return a.count > b.count end)
@@ -2628,24 +2712,60 @@ local function startLive()
         notify("Live refused: the observer is not detached safely; reload the client")
         return false
     end
-    installProfilerHook()
-    if Profiler.detachFailed then
-        liveBtn.Text = "Detach failed"
-        notify("Live refused: observer could not be installed and relocked safely; reload the client")
+    if Profiler.state ~= "off" and Profiler.state ~= "paused" then
+        if Profiler.state == "detach failed" then
+            liveBtn.Text = "Detach failed"
+            notify("Live refused: the observer is not detached safely; reload the client")
+        else
+            notify("Live refused: observer is busy (" .. tostring(Profiler.state) .. ")")
+        end
+        return false
+    end
+    local fromPaused = Profiler.state == "paused"
+    if not moveLiveState(fromPaused and "resuming" or "installing") then return false end
+    local installedOk, installState = installProfilerHook()
+    if not installedOk then
+        if installState == "detach failed" then
+            Profiler.detachFailed = true
+            moveLiveState("detach failed")
+            liveBtn.Text = "Detach failed"
+            notify("Live refused: observer could not be installed and relocked safely; reload the client")
+        else
+            moveLiveState(fromPaused and "paused" or "off")
+            liveBtn.Text = "Hook unavailable"
+            notify("Live refused: observer hook unavailable in this executor")
+        end
         return false
     end
     if not Profiler.installed then
+        moveLiveState(fromPaused and "paused" or "off")
         liveBtn.Text = "Hook unavailable"
         notify("Live refused: observer hook unavailable in this executor")
         return false
     end
+    if not moveLiveState("on") then
+        detachProfilerHook()
+        return false
+    end
     liveOn = true
     Profiler.active = true
+    Profiler.hookBusy = false
+    Profiler.placeId = game.PlaceId
     liveGeneration = liveGeneration + 1
     local generation = liveGeneration
     snapState()
     task.spawn(function()
         while liveOn and generation == liveGeneration and not shutdownRequested do
+            local placeOk, placeNow = pcall(function() return game.PlaceId end)
+            if placeOk and placeNow ~= Profiler.placeId then
+                if not stopLive() then
+                    notify("Live paused: place changed and observer could not be detached; reload the client")
+                else
+                    notify("Live paused: place changed; observer detached")
+                end
+                if not pcall(renderAll) then Profiler.renderErrors = Profiler.renderErrors + 1 end
+                break
+            end
             snapState()
             if not pcall(renderAll) then Profiler.renderErrors = Profiler.renderErrors + 1 end
             task.wait(2)
@@ -2659,11 +2779,62 @@ stopLive = function()
     liveGeneration = liveGeneration + 1
     liveOn = false
     Profiler.active = false
-    local detached = detachProfilerHook()
+    local state = Profiler.state
+    local detached
+    if state == "on" then
+        if not moveLiveState("pausing") then
+            detached = false
+        elseif not moveLiveState("detaching") then
+            detached = false
+        else
+            detached = detachProfilerHook()
+            if detached then
+                moveLiveState("paused")
+            else
+                Profiler.detachFailed = true
+                moveLiveState("detach failed")
+            end
+        end
+    elseif state == "off" or state == "paused" then
+        detached = true
+    else
+        detached = false
+    end
     liveBtn.Text = detached and "Live: Paused" or "Detach failed"
     liveBtn.BackgroundColor3 = detached and Color3.fromRGB(45, 45, 55) or Color3.fromRGB(140, 65, 45)
     return detached
 end
+
+local function handleObserverShutdown(reason)
+    if viewportConn then
+        pcall(function() viewportConn:Disconnect() end)
+        viewportConn = nil
+    end
+    local state = Profiler.state
+    if state == "on" then
+        if not stopLive() then
+            if type(warn) == "function" then
+                pcall(warn, "Anticheat Probe: observer could not be detached after " .. reason .. "; reload the client")
+            end
+        end
+    end
+    state = Profiler.state
+    if state == "detach failed" then
+        if type(warn) == "function" then
+            pcall(warn, "Anticheat Probe: GUI ended while observer detach failed after " .. reason .. "; reload the client")
+        end
+        return
+    end
+    if state == "off" or state == "paused" then
+        if moveLiveState("closed") then clearLoadedGuard() end
+    elseif state == "on" or state == "installing" or state == "resuming" or state == "pausing" or state == "detaching" then
+        if type(warn) == "function" then
+            pcall(warn, "Anticheat Probe: GUI ended during Live state " .. state .. "; reload the client")
+        end
+    end
+end
+pcall(function() screenGui.Destroying:Connect(function() handleObserverShutdown("GUI destroy") end) end)
+pcall(function() game.Destroying:Connect(function() handleObserverShutdown("game unload") end) end)
 
 runBtn.MouseButton1Click:Connect(runAll)
 local probeArmedUntil, probeArmToken = 0, 0
@@ -2785,6 +2956,7 @@ wipeBtn.MouseButton1Click:Connect(function()
     findingsVersion = findingsVersion + 1
     Profiler.remotes = {}; Profiler.lastState = nil
     Profiler.remoteKinds = 0
+    Profiler.suspiciousNames = {}; Profiler.suspiciousVersion = -1
     Profiler.errors, Profiler.renderErrors = 0, 0
     Outcomes.entries = {}; Outcomes.active = {}; AutoProbe.results = {}
     renderAll()
@@ -2804,11 +2976,13 @@ closeBtn.MouseButton1Click:Connect(function()
     if closeAnywayAvailable then
         -- The observer is inactive, but another hook may have replaced our metatable entry.
         -- Keep the load guard set so this session cannot stack another observer.
+        moveLiveState("closed")
         screenGui:Destroy()
         return
     end
     if closeWithoutSaveAvailable then
         clearLoadedGuard()
+        moveLiveState("closed")
         screenGui:Destroy()
         return
     end
@@ -2842,6 +3016,7 @@ closeBtn.MouseButton1Click:Connect(function()
             return
         end
         clearLoadedGuard()
+        moveLiveState("closed")
         screenGui:Destroy()
     end)
 end)
@@ -2888,6 +3063,7 @@ task.spawn(function()
         while AutoProbe.running or running do task.wait(0.05) end
         if stopLive() then
             clearLoadedGuard()
+            moveLiveState("closed")
             screenGui:Destroy()
         else
             titleLabel.Text = "Startup failed; observer could not be detached. Reload the client."
