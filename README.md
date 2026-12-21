@@ -5,8 +5,8 @@ Probe is a client-side diagnostic script for **Roblox experiences you own or are
 ## Important limitations and safety
 
 - Use it only in an isolated test place or other environment where you have permission. Do not run state-changing probes in public experiences or against other players.
-- Most scans are observational, but the optional **Live** mode temporarily installs a `game.__namecall` observer. This changes the local client's call path. Live is off by default; pausing it attempts to restore the previous metatable entry. If safe restoration fails, the UI reports that and offers a separate **Close anyway** action; the observer is inactive, the load guard remains set, and reloading the client is the safest cleanup.
-- **Probe** temporarily changes the local character's WalkSpeed, JumpPower, and HipHeight for short observation windows. It does not perform an automatic position/teleport test. Probe requires two clicks within five seconds. Each property is restored only if the same character is still active and the value still equals the test value. If something else changes it during the window, Probe preserves that newer value rather than overwriting it. Close cancels the sequence and waits for cleanup.
+- Most scans are observational, but the optional **Live** mode temporarily installs a `game.__namecall` observer. This changes the local client's call path. Live is off by default. The observer is installed only after you click Live or confirm a Probe. Pausing Live attempts to restore the previous metatable entry. If safe restoration fails, the UI reports that and offers a separate **Close anyway** action; the observer is inactive, the load guard remains set, and reloading the client is the safest cleanup. A failed detach blocks another observer from being installed, so hooks cannot stack silently.
+- **Probe** temporarily changes the local character's WalkSpeed, JumpPower, and HipHeight for short observation windows. It does not perform an automatic position/teleport test. Probe requires two clicks within five seconds. Each property is restored only if the same character is still active and the value still equals the test value. If something else changes it during the window, Probe preserves that newer value rather than overwriting it. Cleanup reads the value back and reports a failure if the restore does not hold. Close cancels the sequence and waits for cleanup.
 - Calls observed during a probe or near a monitored remote are temporal observations only. Probe does not establish that a call caused a state change or that the server accepted/rejected anything.
 - Fingerprints and keyword matches are heuristics. A match is a lead to inspect, not identification. No client observation can establish server-side enforcement.
 
@@ -19,17 +19,17 @@ On startup, Probe runs compatibility checks and a read-only scan. Compatibility 
 ### Controls
 
 - **Run All**: re-runs the local scans. It does not deliberately fire remotes.
-- **Live: Off / Live: On**: enables/disables remote-call and local-state observation. This installs the observer only after explicit opt-in and attempts to detach it when paused.
-- **Probe**: click once to arm, then click again within five seconds to confirm the temporary local character changes. Only use in an authorized test environment.
-- **JSON**: copies the current snapshot to the clipboard when clipboard support is available.
-- **Wipe**: stops Live, clears in-memory history and pending outcome monitors, and attempts to delete the saved file. If file deletion is unavailable, the UI says that only memory was cleared.
-- **Close**: stops active work, waits for a probe to clean up, attempts to detach Live, saves the snapshot, then removes the UI.
+- **Live (Off / On / Paused)**: enables/disables remote-call and local-state observation. This installs the observer only after explicit opt-in and attempts to detach it when paused. If the observer is unavailable, the button says so. If detach fails, the button stays in the failed state and does not install another observer.
+- **Probe**: click once to arm, then click again within five seconds to confirm the temporary local character changes. If Live is off, the confirming click turns it on for the probe sequence; at the end of the sequence Probe pauses Live and attempts to detach the observer. If Live was already on, Probe leaves it on. Only use in an authorized test environment.
+- **JSON**: copies the current snapshot to the clipboard when clipboard support is available. It does not send data anywhere.
+- **Wipe**: click twice within three seconds to confirm. It stops Live, clears in-memory history and pending outcome monitors, and attempts to delete the saved file. If file I/O or file deletion is unavailable, the UI says that only memory was cleared.
+- **Close**: stops active work, waits for a probe to clean up, attempts to detach Live, saves the snapshot (marking the session closed when detach succeeds), then removes the UI. If detach fails, it reports that and offers **Close anyway**, which keeps the load guard set.
 
 ## Data and privacy
 
-When file I/O is available, Probe stores a local JSON snapshot under `ACProbeV7/<placeId>.json` (or a flat-file fallback). It may contain the Roblox account name and user ID, place ID, local script/instance paths, observations, and session history. Probe does not upload data or make HTTP requests. The JSON clipboard action is explicit; inspect the snapshot before sharing it.
+When file I/O is available, Probe stores a local JSON snapshot under `ACProbeV7/<placeId>.json` (or a flat-file fallback). The `ACProbeV7` folder name is kept so existing saved files still load. It may contain the Roblox account name and user ID, place ID, local script/instance paths, observations, and session history. Probe does not upload data or make HTTP requests. The JSON clipboard action is explicit; inspect the snapshot before sharing it.
 
-Saved schema 7 snapshots are accepted and merged into schema 8 data. Invalid, oversized, mismatched-place, or unsupported-schema files are ignored rather than merged. Outcome history is restored from a valid saved snapshot.
+Saved schema 7 and schema 8 snapshots are accepted. A snapshot is ignored unless it is valid JSON, at most 2 MiB, from the same place ID, and has a supported schema. Schema 7 records are merged into schema 8 data: finding keys are rebuilt, missing raw finding state (`rawLevel`, `rawWeight`) is derived from the saved level and weight, unknown fields are dropped or clamped, the newest 59 unique saved sessions are kept (60 with the current session), and at most 200 saved outcomes are restored. Reputation, baseline, session findings, and outcome history are restored only after field-by-field validation.
 
 ## Development checks
 

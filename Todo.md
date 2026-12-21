@@ -16,6 +16,19 @@
 - [x] Add dependency-free source-contract regression tests for the reviewed invariants.
 - [x] Fix `safe()` so successful `false` return values are preserved rather than converted to `nil`.
 
+## Follow-up fixes (source review)
+
+- [x] Make the Wipe confirmation use one handler with an arm token so repeated clicks do not stack connections; report "Memory only" when file I/O or deletion is unavailable.
+- [x] Have Probe turn Live on only for its own sequence and attempt to detach it when the sequence ends; leave a user-enabled Live session alone.
+- [x] Give each Live session a generation token so a quick pause/resume cannot stack render loops; refuse to install while detach is failed.
+- [x] Refuse to install the Live observer without `getnamecallmethod`, and handle a failed metatable relock by rolling back or reporting detach failure instead of leaving it silent.
+- [x] Verify restored character properties by reading them back, and mark a probe change as applied only after the assignment succeeds.
+- [x] Wrap snapshot building in `saveNow` and JSON export so a snapshot error cannot abort Close or the export button; keep all network APIs out of the script.
+- [x] Tighten schema 7 to 8 merging: limit and dedupe saved sessions, cap restored outcomes, merge saved session/account provenance, and keep raw finding fallbacks.
+- [x] Mark the current session closed on successful Close, after detach and before the final save.
+- [x] Require a real GUI parent before using the `gethui()` result.
+- [x] Add source-contract checks for controls, no-network behavior, merge caps/rules, Wipe/Close ordering, Probe cleanup, and Live lifecycle.
+
 ## Runtime validation still needed
 
 - [ ] In an authorized Roblox test place, verify Live attaches only after clicking, pauses by detaching, and handles a changed `__namecall` entry without overwriting it.
