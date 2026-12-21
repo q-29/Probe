@@ -1,5 +1,7 @@
 -- Anticheat Probe v7 — client-side diagnostics for authorized test environments.
 -- Read-only by default. Live observation and temporary character probes require explicit action.
+-- Layout: executor/compat -> fingerprints/hook checks -> findings/persistence -> outcomes/profiler
+-- -> architecture/recommendations -> scan probes -> GUI -> AutoProbe -> runner/buttons -> kickoff.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -11,6 +13,7 @@ local player = Players.LocalPlayer
 
 local SCHEMA = 8
 local LEGACY_SCHEMA = 7
+local MAX_SESSIONS = 60
 local function safe(fn, ...)
     local ok, result = pcall(fn, ...)
     if ok then return result end
@@ -59,7 +62,8 @@ end
 local getrawmt          = getrawmetatable or (debug and debug.getmetatable)
 local newcclosure       = newcclosure or function(f) return f end
 local setclipboard      = setclipboard or toclipboard or (syn and syn.write_clipboard)
-local getnamecallmethod = getnamecallmethod or function() return nil end
+local hasNamecallMethod = type(getnamecallmethod) == "function"
+local getnamecallmethod = hasNamecallMethod and getnamecallmethod or function() return nil end
 local decompile         = decompile or (syn and syn.decompile)
 
 -- ============================================================
@@ -635,9 +639,9 @@ local function buildSnapshot()
         else hist[#hist+1]=s end
     end
     if not found then hist[#hist+1]=currentSession end
-    if #hist > 60 then
+    if #hist > MAX_SESSIONS then
         local t = {}
-        for i = #hist-59, #hist do t[#t+1] = hist[i] end
+        for i = #hist - MAX_SESSIONS + 1, #hist do t[#t+1] = hist[i] end
         hist = t
     end
     local rep = {}
@@ -662,7 +666,7 @@ local function saveNow()
     currentSession.compatScore = Compat.score
     currentSession.findingCount = 0
     for _, cat in ipairs(CATEGORIES) do currentSession.findingCount = currentSession.findingCount + #findings[cat] end
-    local ok, enc = pcall(HttpService.JSONEncode, HttpService, buildSnapshot())
+    local ok, enc = pcall(function() return HttpService:JSONEncode(buildSnapshot()) end)
     if ok and type(enc) == "string" then pcall(writefile, getStoragePath(), enc) end
 end
 
@@ -674,7 +678,7 @@ local function persistLoad()
     if not ok or not exists then return nil end
     local okRead, content = pcall(readfile, p)
     if not okRead or type(content) ~= "string" or content == "" or #content > 2 * 1024 * 1024 then return nil end
-    local okDecode, data = pcall(HttpService.JSONDecode, HttpService, content)
+    local okDecode, data = pcall(function() return HttpService:JSONDecode(content) end)
     if not okDecode or type(data) ~= "table" then return nil end
     if data.schema ~= SCHEMA and data.schema ~= LEGACY_SCHEMA then return nil end
     if data.placeId ~= game.PlaceId then return nil end
@@ -682,7 +686,7 @@ local function persistLoad()
 end
 
 local function persistDelete()
-    if not features.file_io then return true end
+    if not features.file_io then return false, "file I/O unavailable" end
     if type(delfile) ~= "function" or type(isfile) ~= "function" then return false, "file deletion unavailable" end
     local path = getStoragePath()
     local ok, exists = pcall(isfile, path)
@@ -714,17 +718,27 @@ local function savedStringList(value, maxItems, maxLength)
     return out
 end
 
+local function appendUnique(target, items, maxItems)
+    for _, item in ipairs(items) do
+        if #target >= maxItems then break end
+        if not table.find(target, item) then target[#target + 1] = item end
+    end
+end
+
 local function mergeLoaded(loaded)
     if type(loaded) ~= "table" or (loaded.schema ~= SCHEMA and loaded.schema ~= LEGACY_SCHEMA)
        or loaded.placeId ~= game.PlaceId then
         return 0, 0
     end
     local merged, sess = 0, 0
+    local seenSessions = {}
+    for _, existing in ipairs(sessionHistory) do seenSessions[existing.id] = true end
     if type(loaded.sessions) == "table" then
-        local first = math.max(1, #loaded.sessions - 59)
+        local first = math.max(1, #loaded.sessions - (MAX_SESSIONS - 1) + 1)
         for i = first, #loaded.sessions do
             local s = loaded.sessions[i]
-            if type(s) == "table" and type(s.id) == "string" and #s.id <= 128 and s.id ~= sessionId then
+            if type(s) == "table" and type(s.id) == "string" and #s.id > 0 and #s.id <= 128
+               and s.id ~= sessionId and not seenSessions[s.id] then
                 local savedSession = {
                     id=s.id,
                     account=type(s.account) == "string" and s.account:sub(1, 64) or "?",
@@ -763,6 +777,7 @@ local function mergeLoaded(loaded)
                     end
                 end
                 table.insert(sessionHistory, savedSession)
+                seenSessions[s.id] = true
                 sess = sess + 1
             end
         end
@@ -789,6 +804,12 @@ local function mergeLoaded(loaded)
                             ex.lastSeen = math.max(ex.lastSeen or lastSeen, lastSeen)
                             ex.rawWeight = math.max(ex.rawWeight or 0, rawWeight)
                             if (SEV[rawLevel] or 0) > (SEV[ex.rawLevel] or 0) then ex.rawLevel = rawLevel end
+                            ex.sessions = ex.sessions or {}
+                            appendUnique(ex.sessions, savedStringList(e.sessions, 60, 128), 60)
+                            ex.accounts = ex.accounts or {}
+                            appendUnique(ex.accounts, savedStringList(e.accounts, 60, 64), 60)
+                            ex.remoteName = ex.remoteName or (type(e.remoteName) == "string" and e.remoteName:sub(1, 255) or nil)
+                            ex.scriptPath = ex.scriptPath or (type(e.scriptPath) == "string" and e.scriptPath:sub(1, 1024) or nil)
                         elseif #findings[cat] < 500 then
                             local entry = {
                                 key=key, level=rawLevel, weight=rawWeight,
@@ -848,6 +869,7 @@ local function mergeLoaded(loaded)
                 end
             end
         end
+        while #Outcomes.entries > Outcomes.MAX do table.remove(Outcomes.entries, 1) end
     end
     return merged, sess
 end
@@ -1066,7 +1088,7 @@ end
 
 local function installProfilerHook()
     if Profiler.installed or Profiler.detachFailed or shutdownRequested then return end
-    if not features.getrawmetatable or not features.setreadonly or type(getnamecallmethod) ~= "function" then return end
+    if not features.getrawmetatable or not features.setreadonly or not hasNamecallMethod then return end
     local ok, mt = pcall(getrawmt, game)
     if not ok or not mt then return end
     local old = mt.__namecall
@@ -1094,9 +1116,22 @@ local function installProfilerHook()
     local unlocked = pcall(setreadonly, mt, false)
     if not unlocked then return end
     local assigned = pcall(function() mt.__namecall = hook end)
-    pcall(setreadonly, mt, true)
+    local relocked = pcall(setreadonly, mt, true)
     if not assigned then return end
     Profiler.hook, Profiler.original = hook, old
+    if not relocked then
+        -- Never leave a failed relock unreported: try to roll back, otherwise mark cleanup failed.
+        local rollbackUnlocked = pcall(setreadonly, mt, false)
+        local rolledBack = rollbackUnlocked and pcall(function() mt.__namecall = old end)
+        local rollbackRelocked = pcall(setreadonly, mt, true)
+        if rolledBack then
+            Profiler.hook, Profiler.original = nil, nil
+            Profiler.installed, Profiler.detachFailed = false, not rollbackRelocked
+        else
+            Profiler.installed, Profiler.detachFailed = true, true
+        end
+        return
+    end
     Profiler.installed, Profiler.detachFailed = true, false
 end
 
@@ -1516,8 +1551,11 @@ screenGui.Name = "ACProbeV7_" .. math.random(1000, 9999)
 screenGui.ResetOnSpawn = false
 screenGui.IgnoreGuiInset = true
 local okP = pcall(function()
-    if gethui then screenGui.Parent = gethui()
-    else screenGui.Parent = game:GetService("CoreGui") end
+    local parent = nil
+    if type(gethui) == "function" then parent = gethui() end
+    if not parent then parent = game:GetService("CoreGui") end
+    if not parent then error("no GUI parent available") end
+    screenGui.Parent = parent
 end)
 if not okP then
     local playerGui = player:FindFirstChildOfClass("PlayerGui")
@@ -2106,7 +2144,10 @@ end
 -- ============================================================
 -- AutoProbe (explicitly confirmed, cancellable, conditional cleanup)
 -- ============================================================
-AutoProbe = {results = {}, running = false, cancelRequested = false}
+AutoProbe = {results = {}, running = false, cancelRequested = false, autoLive = false, liveGeneration = 0}
+local liveOn = false
+local liveGeneration = 0
+local stopLive
 
 local function snapshotCounts()
     local counts = {}
@@ -2175,8 +2216,8 @@ local function runPropertyProbe(name, char, target, property, transform, waitSec
         end
         original = target[property]
         probeValue = transform(original)
-        applied = true
         target[property] = probeValue
+        applied = true
     end, function()
         if not applied then return true end
         if not char.Parent or player.Character ~= char or target.Parent ~= char then
@@ -2187,6 +2228,11 @@ local function runPropertyProbe(name, char, target, property, transform, waitSec
         if current ~= probeValue then return true, "value changed independently; preserved" end
         local restoreOk, restoreErr = pcall(function() target[property] = original end)
         if not restoreOk then return false, tostring(restoreErr) end
+        local verifyOk, restored = pcall(function() return target[property] end)
+        if not verifyOk then return false, "could not verify restored value" end
+        if restored ~= original then
+            return false, string.format("restore did not hold: %s ~= %s", tostring(restored), tostring(original))
+        end
         return true
     end, waitSec)
 end
@@ -2225,10 +2271,22 @@ local function runAutoProbes()
         table.insert(AutoProbe.results, {name="runner", level="fail", msg=tostring(runErr)})
     end
     AutoProbe.running = false
+    -- If Probe turned Live on for this sequence and the user did not change it,
+    -- detach the observer when the sequence ends. Close performs its own detach.
+    local detachReport = nil
+    if AutoProbe.autoLive and not shutdownRequested and liveOn
+       and liveGeneration == AutoProbe.liveGeneration then
+        if not stopLive() then
+            detachReport = "observer could not be detached; reload the client"
+        end
+    end
+    AutoProbe.autoLive = false
     if not shutdownRequested then
         saveNow()
         renderAll()
-        titleLabel.Text = "  Anticheat Probe v7"
+        titleLabel.Text = detachReport
+            and ("  Anticheat Probe v7 — " .. detachReport)
+            or "  Anticheat Probe v7"
     end
 end
 
@@ -2269,7 +2327,6 @@ local function runAll()
     titleLabel.Text = "  Anticheat Probe v7"
 end
 
-local liveOn = false
 local function startLive()
     if liveOn or shutdownRequested then return false end
     if Profiler.detachFailed then
@@ -2283,9 +2340,11 @@ local function startLive()
     end
     liveOn = true
     Profiler.active = true
+    liveGeneration = liveGeneration + 1
+    local generation = liveGeneration
     snapState()
     task.spawn(function()
-        while liveOn and not shutdownRequested do
+        while liveOn and generation == liveGeneration and not shutdownRequested do
             snapState()
             renderAll()
             task.wait(2)
@@ -2295,7 +2354,8 @@ local function startLive()
     liveBtn.BackgroundColor3 = Color3.fromRGB(40, 120, 80)
     return true
 end
-local function stopLive()
+stopLive = function()
+    liveGeneration = liveGeneration + 1
     liveOn = false
     Profiler.active = false
     local detached = detachProfilerHook()
@@ -2324,7 +2384,13 @@ probeBtn.MouseButton1Click:Connect(function()
     probeArmedUntil = 0
     probeArmToken = probeArmToken + 1
     probeBtn.Text = "Probe"
-    if not liveOn and not startLive() then return end
+    local autoLive = false
+    if not liveOn then
+        if not startLive() then return end
+        autoLive = true
+    end
+    AutoProbe.autoLive = autoLive
+    AutoProbe.liveGeneration = liveGeneration
     task.spawn(runAutoProbes)
 end)
 liveBtn.MouseButton1Click:Connect(function()
@@ -2333,7 +2399,10 @@ liveBtn.MouseButton1Click:Connect(function()
 end)
 exportBtn.MouseButton1Click:Connect(function()
     if not features.setclipboard then exportBtn.Text = "No clip"; task.wait(1); exportBtn.Text = "JSON"; return end
-    local payload = buildSnapshot()
+    local snapOk, payload = pcall(buildSnapshot)
+    if not snapOk or type(payload) ~= "table" then
+        exportBtn.Text = "Snap err"; task.wait(1); exportBtn.Text = "JSON"; return
+    end
     payload.score = scoreAll()
     payload.band = (threatBand(scoreAll()))
     payload.sUNCStatus = {present=sUNC.present, missing=sUNC.missing, count=sUNC.count, total=sUNC.total}
@@ -2348,44 +2417,53 @@ exportBtn.MouseButton1Click:Connect(function()
     exportBtn.Text = "Copied!"
     task.wait(1); exportBtn.Text = "JSON"
 end)
+local wipeArmedUntil, wipeArmToken = 0, 0
 wipeBtn.MouseButton1Click:Connect(function()
-    wipeBtn.Text = "Sure?"
-    local armed = true
-    task.delay(3, function() if armed then armed = false; wipeBtn.Text = "Wipe" end end)
-    local conn
-    conn = wipeBtn.MouseButton1Click:Connect(function()
-        if not armed then return end
-        if running or AutoProbe.running or startupRunning then
-            armed = false; conn:Disconnect()
-            wipeBtn.Text = "Busy"
-            task.delay(1, function() if wipeBtn.Parent then wipeBtn.Text = "Wipe" end end)
-            return
-        end
-        armed = false; conn:Disconnect()
-        local hookDetached = true
-        if liveOn or Profiler.installed then hookDetached = stopLive() end
-        Outcomes.generation = Outcomes.generation + 1
-        Outcomes.active = {}
-        local fileDeleted = persistDelete()
-        for _, c in ipairs(CATEGORIES) do
-            for i = #findings[c], 1, -1 do findings[c][i] = nil end
-        end
-        findingsIndex = {}; sessionHistory = {}
-        Reputation.entries = {}; Baseline = {}
-        currentSession.findingsByKey = {}
-        currentSession.findingCount = 0
-        currentSession.scanComplete = false
-        Profiler.remotes = {}; Profiler.states = {}; Profiler.lastState = nil
-        Outcomes.entries = {}; Outcomes.active = {}; AutoProbe.results = {}
-        renderAll()
-        wipeBtn.Text = fileDeleted and "Wiped" or "Memory only"
-        if not fileDeleted then
-            titleLabel.Text = "In-memory data cleared; saved file could not be deleted."
-        elseif not hookDetached then
-            titleLabel.Text = "History cleared; observer is inactive but could not be detached. Reload the client."
-        end
-        task.wait(1); wipeBtn.Text = "Wipe"
-    end)
+    if shutdownRequested then return end
+    if os.clock() > wipeArmedUntil then
+        wipeArmedUntil = os.clock() + 3
+        wipeArmToken = wipeArmToken + 1
+        local token = wipeArmToken
+        wipeBtn.Text = "Sure?"
+        task.delay(3, function()
+            if token == wipeArmToken and not shutdownRequested and wipeBtn.Parent then
+                wipeArmedUntil = 0
+                wipeBtn.Text = "Wipe"
+            end
+        end)
+        return
+    end
+    wipeArmedUntil = 0
+    wipeArmToken = wipeArmToken + 1
+    if running or AutoProbe.running or startupRunning then
+        wipeBtn.Text = "Busy"
+        task.delay(1, function() if wipeBtn.Parent and wipeBtn.Text == "Busy" then wipeBtn.Text = "Wipe" end end)
+        return
+    end
+    local hookDetached = true
+    if liveOn or Profiler.installed or Profiler.detachFailed then hookDetached = stopLive() end
+    Outcomes.generation = Outcomes.generation + 1
+    Outcomes.active = {}
+    local fileDeleted = persistDelete()
+    for _, c in ipairs(CATEGORIES) do
+        for i = #findings[c], 1, -1 do findings[c][i] = nil end
+    end
+    findingsIndex = {}; sessionHistory = {}
+    Reputation.entries = {}; Baseline = {}
+    currentSession.findingsByKey = {}
+    currentSession.findingCount = 0
+    currentSession.scanComplete = false
+    Profiler.remotes = {}; Profiler.states = {}; Profiler.lastState = nil
+    Outcomes.entries = {}; Outcomes.active = {}; AutoProbe.results = {}
+    renderAll()
+    wipeBtn.Text = fileDeleted and "Wiped" or "Memory only"
+    if not fileDeleted then
+        titleLabel.Text = "In-memory data cleared; saved file could not be deleted."
+    elseif not hookDetached then
+        titleLabel.Text = "History cleared; observer is inactive but could not be detached. Reload the client."
+    end
+    task.wait(1)
+    if wipeBtn.Parent then wipeBtn.Text = "Wipe" end
 end)
 local closePending, closeAnywayAvailable = false, false
 closeBtn.MouseButton1Click:Connect(function()
@@ -2403,14 +2481,17 @@ closeBtn.MouseButton1Click:Connect(function()
     task.spawn(function()
         while AutoProbe.running or running or startupRunning do task.wait(0.05) end
         local detached = stopLive()
-        saveNow()
         if not detached then
+            saveNow()
             titleLabel.Text = "Could not detach the observer safely. Retry, or close anyway and reload the client."
             closeBtn.Text = "Close anyway"
             closeAnywayAvailable = true
             closePending = false
             return
         end
+        currentSession.endReason = "closed"
+        currentSession.ended = os.time()
+        saveNow()
         clearLoadedGuard()
         screenGui:Destroy()
     end)
