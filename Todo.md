@@ -63,6 +63,16 @@
 - [x] Align the Controls section of README with the on-screen bottom-bar labels and order, and list the same control flow in the Recs tab.
 - [x] Add source-contract tests for the fourth-round fixes.
 
+## Fifth-round fixes (fresh-eyes review)
+
+- [x] Send crashed probe findings into declared categories (behavioral crashes to `remotes`; all others to their own category) and scan-loop crashes to `environment`, so they appear in snapshots, Detections, Overview, and Wipe; previously the undeclared `runner` and `behavioral` keys were saved nowhere and never cleared.
+- [x] Count `warn` connection findings in the architecture classifier (the probe only emits `warn`, so the old `fail`-only count was always zero), connect a Live-observed Kick ending to the kick recommendation, list only outcomes the monitor records in the empty Outcomes view, and replace the duplicate Detections category list with `CATEGORIES`.
+- [x] Type-check every executor fallback primitive (`getrawmetatable`, `newcclosure`, `setclipboard`/`toclipboard`/`syn.write_clipboard`, `getnamecallmethod`, `decompile`), drop a non-table `getgenv` result instead of indexing it later, and use `safe(gethui)` plus a `typeof` Instance check before falling back to `CoreGui` and `PlayerGui`; warn in executor output instead of returning silently when no GUI parent exists.
+- [x] Add a numbered 16-section map at the top of `main.lua`, normalize all boxed section markers to match it, and remove the unused `Stealth.findings` and `Stealth.detectable` fields.
+- [x] Add a remainder row when Live hides profiles past the first 20, and a skip row when the connections probe has no character signals to inspect.
+- [x] Strengthen source tests: exact `persistLoad` failure returns, real fingerprint branch checks, narrower merge sections, literal push categories checked against `CATEGORIES`, duplicate key-builder count, and a `probe_` reference check in the helper analyzer.
+- [x] Document each executor API fallback and its missing-API message in README, and add source-contract tests for the fifth-round fixes.
+
 ## Runtime validation still needed
 
 - [ ] In an authorized Roblox test place, verify Live attaches only after clicking, pauses by detaching, and handles a changed `__namecall` entry without overwriting it.

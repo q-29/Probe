@@ -141,6 +141,14 @@ class SourceHelperTests(unittest.TestCase):
         result = analyze(SOURCE)
         self.assertEqual(result["missing"], [])
 
+    def test_probe_helpers_are_defined_and_referenced(self) -> None:
+        code = strip_lua(SOURCE)
+        defined = set(re.findall(r"\blocal\s+function\s+(probe_\w+)\s*\(", code))
+        referenced = set(re.findall(r"\b(probe_\w+)\b", code))
+        self.assertEqual(len(defined), 8)
+        self.assertEqual(sorted(referenced - defined), [])
+        self.assertIn("probe_behavioral", referenced)
+
     def test_checker_catches_planted_errors(self) -> None:
         sample = "\n".join([
             "local function twice() end",
