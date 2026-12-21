@@ -1,6 +1,23 @@
 # Probe review follow-up
 
+## Open runtime validation (needs a live Roblox client)
+
+- [ ] In an authorized Roblox test place, verify Live attaches only after clicking, pauses by detaching, and handles a changed `__namecall` entry without overwriting it.
+- [ ] In an authorized test place, confirm each temporary character property is restored when unchanged, left untouched if independently changed, and cleaned up when Close is clicked mid-probe.
+- [ ] Verify save/load, schema-7 migration, Wipe behavior, and clipboard export using an executor that supports those APIs.
+- [ ] In an authorized test place, exercise Live pause, Wipe, Close, GUI removal, respawn, and a place change; confirm the metatable is restored or a detach-failed warning is visible and the observer cannot be installed again.
+- [ ] In an authorized test place, check the title bar, warnings, Live remote list, and wrapped rows at the smallest supported window size.
+
 ## Completed
+
+### Eighth-round fixes (first-run guide and honest tabs)
+
+- [x] Add a first-run README section that states what to do before the first scan, what all 10 tabs show after the scan, and that the scan does not change the character while Probe changes WalkSpeed, JumpPower, and HipHeight for 2 seconds each (about 7 seconds total).
+- [x] Add troubleshooting entries for hook unavailable, detach failed, file I/O unavailable, save too large, clipboard unavailable, and GUI parent missing, each with a next step and no safety promise.
+- [x] Replace vague armed prompts: Probe shows **Confirm probe** and states the exact property changes, timing, and restore rule; Wipe shows **Confirm wipe** and states what it stops, clears, and deletes. Both reset stale title text when the arm expires.
+- [x] Make the Detections tab skip click instructions when empty, add a remainder row when more than 60 rows exist so the header count matches the list, and make the Outcomes empty-state text list the changes the monitor actually records, including HipHeight emphasis.
+- [x] Expand `.gitignore` for temporary files, add a README repository file list checked against the real files, and move open runtime validation items above completed rounds in Todo.
+- [x] Add round-8 source-contract tests for the first-run claims, troubleshooting entries and wording, two-click prompts, tab count/empty/label rules, repository files, `.gitignore`, and Todo order.
 
 - [x] Require a two-click confirmation before running character probes; cancel them on Close and wait for cleanup.
 - [x] Restore WalkSpeed, JumpPower, and HipHeight only when the same character is still active and the value still matches the probe's change. Removed automatic position and noclip probes to avoid disruptive movement/collision changes.
@@ -91,11 +108,3 @@
 - [x] Reset the suspicious-remote cache on Wipe and confirm every finding-level, weight, baseline, reputation, merge, and eviction change bumps the version read by the Live hook.
 - [x] Fit the GUI to small viewports with a viewport-updated `UIScale` and centered anchor; wrap long title-bar warnings, truncate header info without overlap, wrap rows with dynamic heights, show full remote names in the Live tab, and disconnect the viewport listener on shutdown.
 - [x] Add round-7 source-contract tests for the state table, hook wrapper and install/detach guards, every exit path, cache invalidation, and GUI fit/wrapping.
-
-## Runtime validation still needed
-
-- [ ] In an authorized Roblox test place, verify Live attaches only after clicking, pauses by detaching, and handles a changed `__namecall` entry without overwriting it.
-- [ ] In an authorized test place, confirm each temporary character property is restored when unchanged, left untouched if independently changed, and cleaned up when Close is clicked mid-probe.
-- [ ] Verify save/load, schema-7 migration, Wipe behavior, and clipboard export using an executor that supports those APIs.
-- [ ] In an authorized test place, exercise Live pause, Wipe, Close, GUI removal, respawn, and a place change; confirm the metatable is restored or a detach-failed warning is visible and the observer cannot be installed again.
-- [ ] In an authorized test place, check the title bar, warnings, Live remote list, and wrapped rows at the smallest supported window size.

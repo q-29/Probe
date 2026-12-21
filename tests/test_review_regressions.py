@@ -4,6 +4,7 @@ These tests guard reviewed safety/correctness invariants without requiring Roblo
 They are intentionally source-contract tests, not a substitute for an authorized runtime test.
 """
 from pathlib import Path
+import fnmatch
 import re
 import unittest
 
@@ -637,9 +638,11 @@ class ReviewRegressionTests(unittest.TestCase):
         headings = ("**Run All**", "**Probe**", "**Live: Off**", "**JSON**", "**Wipe**", "**Close**")
         heading_positions = [controls.index(h) for h in headings]
         self.assertEqual(heading_positions, sorted(heading_positions))
-        for phrase in ("Confirm?", "Sure?", "Live: Paused", "Detach failed", "Hook unavailable", "Close anyway"):
+        for phrase in ("Confirm probe", "Confirm wipe", "Live: Paused", "Detach failed", "Hook unavailable", "Close anyway"):
             self.assertIn(phrase, controls)
             self.assertIn(phrase, SOURCE)
+        self.assertNotIn("Confirm?", controls)
+        self.assertNotIn("Sure?", controls)
 
 
     def test_section_map_matches_boxed_markers_in_order(self) -> None:
@@ -683,11 +686,17 @@ class ReviewRegressionTests(unittest.TestCase):
 
     def test_outcome_watch_list_matches_monitored_changes(self) -> None:
         render = section("local function renderOutcomes()", "local renderAll")
-        self.assertIn("Watch for: teleport-back, WalkSpeed reset, HP drop, tool removal, GUI change.", render)
-        self.assertNotIn("HP drop, kick", render)
+        self.assertIn("Recorded changes: position >15 studs, WalkSpeed, JumpPower, HipHeight, health drop, tool removal, PlayerGui count, character removed.", render)
+        self.assertNotIn("Watch for:", render)
+        self.assertNotIn("teleport-back", render)
+        self.assertIn('c:find("HipHeight")', render)
         monitor = section("function Outcomes.startMonitor", "-- 9. Behavioral profiler")
-        self.assertIn('"health dropped', monitor)
-        self.assertIn('"tool removed', monitor)
+        for marker in (
+            '"teleported %.1f studs"', '"WalkSpeed %s→%s"', '"JumpPower %s→%s"',
+            '"HipHeight %s→%s"', '"health dropped"', '"tool removed"',
+            '"PlayerGui %d→%d"', '"character removed"',
+        ):
+            self.assertIn(marker, monitor)
         self.assertNotIn('"kick', monitor)
 
     def test_executor_primitives_are_type_checked(self) -> None:
@@ -1071,6 +1080,159 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertNotIn("p.name:sub(1, 28)", live)
         self.assertIn("p.name, p.calls, shapeCount, corrStr", live)
         self.assertIn('string.format("Hook: %s · state: %s · recording: %s · %s"', live)
+
+
+    def test_first_run_guide_matches_code_and_lists_all_tabs(self) -> None:
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+        guide = readme[readme.index("### First run\n"):readme.index("### First run and controls")]
+        for must in ("Before the first scan", "authorized to test", "Leave the character spawned", "What each tab shows after the scan"):
+            self.assertIn(must, guide)
+        tabs_src = section("local tabs = {", "local tabButtons")
+        tab_names = re.findall(r'"([^"]+)"', tabs_src)
+        self.assertEqual(tab_names, ["Recs", "Overview", "Changes", "Outcomes", "Detections", "Probes", "Live", "Hook Checks", "Test", "Fingerprint"])
+        for name in tab_names:
+            self.assertIn("**" + name + "**", guide, name)
+        for phrase in (
+            "do not change WalkSpeed, JumpPower, HipHeight", "do not fire remotes",
+            "raises WalkSpeed by 20%, JumpPower by 50%, and HipHeight by 3",
+            "2 seconds each with 0.5 seconds between probes (about 7 seconds total)",
+            "only if the same character is still active and the value still equals the probe value",
+            "keeps that newer value",
+        ):
+            self.assertIn(phrase, guide)
+        run_all = section("local function runAll()", "local function startLive()")
+        for forbidden in ("WalkSpeed =", "JumpPower =", "HipHeight =", "MoveTo(", "PivotTo"):
+            self.assertNotIn(forbidden, run_all)
+        auto = section("local function runAutoProbes()", "-- 15. Runner + Live + Buttons")
+        self.assertIn('"WalkSpeed +20%"', auto)
+        self.assertIn('"JumpPower +50%"', auto)
+        self.assertIn('"HipHeight +3"', auto)
+        self.assertIn("return value * 1.2", auto)
+        self.assertIn("return value * 1.5", auto)
+        self.assertIn("return value + 3", auto)
+        self.assertEqual(auto.count(", 2) end"), 3)
+        self.assertIn("task.wait(0.5)", auto)
+        self.assertIn('Probe running: WalkSpeed +20%, JumpPower +50%, HipHeight +3, 2 s each; restoring only unchanged values...', SOURCE)
+
+    def test_troubleshooting_entries_cover_reported_failures(self) -> None:
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+        tr = readme[readme.index("### Troubleshooting\n"):readme.index("## Data and privacy")]
+        headings = ["Hook unavailable", "Detach failed", "File I/O unavailable", "Save too large", "Clipboard unavailable", "GUI parent missing"]
+        positions = [tr.index("**" + h + "**") for h in headings]
+        self.assertEqual(positions, sorted(positions))
+        self.assertEqual(tr.count("- **"), 6)
+        self.assertEqual(tr.count("Try next:"), 6)
+        for message in (
+            "Live refused: observer hook unavailable in this executor",
+            "Could not detach the observer safely. Close anyway and reload the client.",
+            "saved file not deleted: file I/O unavailable",
+            "snapshot too large (N bytes; limit 2097152)",
+            "JSON refused: clipboard unavailable in this executor",
+            "Anticheat Probe: no GUI parent available (gethui, CoreGui, and PlayerGui all failed)",
+        ):
+            self.assertIn(message, tr)
+        low = tr.lower()
+        for promise in ("is safe", "place is safe", "undetected", "ban-proof", "ban proof", "cannot be detected", "proves the place"):
+            self.assertNotIn(promise, low)
+        self.assertIn("does not prove", low)
+        self.assertIn("observer hook unavailable in this executor", SOURCE)
+        self.assertIn("Could not detach the observer safely. Close anyway and reload the client.", SOURCE)
+        self.assertIn('return false, "file I/O unavailable"', SOURCE)
+        self.assertIn('"snapshot too large ("', SOURCE)
+        self.assertIn("clipboard unavailable in this executor", SOURCE)
+        self.assertIn("no GUI parent available (gethui, CoreGui, and PlayerGui all failed)", SOURCE)
+
+    def test_two_click_prompts_state_changes_and_expire_cleanly(self) -> None:
+        probe_btn = section("probeBtn.MouseButton1Click:Connect(function()", "liveBtn.MouseButton1Click:Connect(function()")
+        self.assertIn('probeBtn.Text = "Confirm probe"', probe_btn)
+        self.assertIn("click Confirm probe within 5 s", probe_btn)
+        self.assertIn("raise local WalkSpeed by 20%, JumpPower by 50%, and HipHeight by 3", probe_btn)
+        self.assertIn("one at a time for 2 s each (about 7 s total)", probe_btn)
+        self.assertIn("restored only if the same character is active and the value still equals the probe value", probe_btn)
+        self.assertIn('if titleLabel.Text == armedText then titleLabel.Text = "  Anticheat Probe v7" end', probe_btn)
+        self.assertNotIn('"Confirm?"', probe_btn)
+        wipe = section("local wipeArmedUntil, wipeArmToken = 0, 0", "local closePending")
+        self.assertIn('wipeBtn.Text = "Confirm wipe"', wipe)
+        self.assertIn("click Confirm wipe within 3 s to stop Live, clear in-memory data and pending outcome monitors, and try to delete the saved file for this place", wipe)
+        self.assertIn('if titleLabel.Text == armedText then titleLabel.Text = "  Anticheat Probe v7" end', wipe)
+        self.assertIn('wipeBtn.Text = "Wiping..."', wipe)
+        self.assertIn('titleLabel.Text = "  Anticheat Probe v7 — in-memory data cleared; no saved snapshot remains"', wipe)
+        self.assertNotIn("Confirm?", SOURCE)
+        self.assertNotIn("Sure?", SOURCE)
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+        controls = readme[readme.index("### First run and controls"):readme.index("## Data and privacy")]
+        self.assertIn("**Confirm probe**", controls)
+        self.assertIn("**Confirm wipe**", controls)
+        self.assertIn("raises local WalkSpeed by 20%, JumpPower by 50%, and HipHeight by 3, one at a time for 2 seconds each (about 7 seconds total)", controls)
+        self.assertIn("stops Live, tries to detach the observer, clears in-memory data and pending outcome monitors, and tries to delete the saved file for this place", controls)
+        self.assertNotIn("Confirm?", readme)
+        self.assertNotIn("Sure?", readme)
+        recs = section("local function renderRecommendations()", "local function renderOverview()")
+        self.assertIn("first arms Confirm probe", recs)
+        self.assertIn("first arms Confirm wipe", recs)
+
+    def test_detection_and_outcome_tabs_match_counts_and_labels(self) -> None:
+        detections = section("local function renderDetections()", "local function renderProbes()")
+        empty = 'if #all == 0 then\n        addHeader("Detections", "Detections")\n        addRow("Detections", "ok", "No active detections")\n        return\n    end\n    addHeader("Detections", string.format("%d reviewable · click: reputation, Shift-click: baseline", #all))'
+        self.assertIn(empty, detections)
+        self.assertLess(detections.index("if #all == 0 then"), detections.index('string.format("%d reviewable'))
+        self.assertIn("for i = 1, math.min(60, #all) do", detections)
+        self.assertIn('if #all > 60 then\n        addRow("Detections", "info", string.format("  … and %d more detections not shown", #all - 60))\n    end', detections)
+        self.assertLess(detections.index("if #all > 60 then"), detections.index('addHeader("Detections", "Baseline controls")'))
+        self.assertIn('addRow("Detections", "info", string.format("Baseline count: %d", countKeys(Baseline)))', detections)
+        outcomes = section("local function renderOutcomes()", "local renderAll")
+        empty_outcomes = 'if #Outcomes.entries == 0 then\n        addHeader("Outcomes", "Outcomes")\n        addRow("Outcomes", "skip", "No outcomes yet — enable Live only in an authorized test environment")'
+        self.assertIn(empty_outcomes, outcomes)
+        self.assertLess(outcomes.index("if #Outcomes.entries == 0 then"), outcomes.index('string.format("%d outcome(s) captured"'))
+        self.assertIn('addHeader("Outcomes", string.format("%d outcome(s) captured", #Outcomes.entries))', outcomes)
+        self.assertIn("for i = #Outcomes.entries, 1, -1 do", outcomes)
+        self.assertIn("Recorded changes: position >15 studs, WalkSpeed, JumpPower, HipHeight, health drop, tool removal, PlayerGui count, character removed.", outcomes)
+        self.assertIn('c:find("HipHeight")', outcomes)
+        for stale in ("Watch for:", "teleport-back", "WalkSpeed reset", "HP drop", "GUI change"):
+            self.assertNotIn(stale, outcomes)
+        monitor = section("function Outcomes.startMonitor(remoteName)", "-- 9. Behavioral profiler")
+        for marker in (
+            '"teleported %.1f studs"', '"WalkSpeed %s→%s"', '"JumpPower %s→%s"',
+            '"HipHeight %s→%s"', '"health dropped"', '"tool removed"',
+            '"PlayerGui %d→%d"', '"character removed"',
+        ):
+            self.assertIn(marker, monitor)
+        self.assertIn("monitorSeconds = 4", SOURCE)
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+        self.assertIn("up to 200 client-visible changes seen within 4 seconds", readme)
+        self.assertIn("It shows up to 60 rows and adds a row for any remainder.", readme)
+
+    def test_repository_files_gitignore_and_todo_order(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        actual = set()
+        for path in root.rglob("*"):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(root)
+            if rel.parts[0] == ".git" or "__pycache__" in rel.parts or rel.suffix in (".pyc", ".pyo"):
+                continue
+            actual.add(rel.as_posix())
+        expected = {"main.lua", "README.md", "Todo.md", ".gitignore", "tests/test_review_regressions.py", "tests/test_source_helpers.py"}
+        self.assertEqual(actual, expected)
+        readme = (root / "README.md").read_text(encoding="utf-8")
+        files_section = readme[readme.index("## Repository files\n"):readme.index("## Development checks")]
+        listed = set(re.findall(r"`([^`]+)`", files_section))
+        self.assertEqual(listed, actual)
+        ignore = (root / ".gitignore").read_text(encoding="utf-8").splitlines()
+        for pattern in ("__pycache__/", "*.py[cod]", ".pytest_cache/", "*.tmp", "*.log", "*.patch", ".DS_Store"):
+            self.assertIn(pattern, ignore)
+        self.assertTrue(fnmatch.fnmatch("scratch.tmp", "*.tmp"))
+        self.assertTrue(fnmatch.fnmatch("run.log", "*.log"))
+        self.assertTrue(fnmatch.fnmatch("fix.patch", "*.patch"))
+        todo = (root / "Todo.md").read_text(encoding="utf-8")
+        open_at = todo.index("## Open runtime validation")
+        completed_at = todo.index("## Completed")
+        self.assertLess(open_at, completed_at)
+        self.assertEqual(todo[open_at:completed_at].count("- [ ]"), 5)
+        self.assertNotIn("- [ ]", todo[completed_at:])
+        self.assertLess(todo.index("### Eighth-round fixes"), todo.index("- [x] Require a two-click confirmation"))
+        for item in ("first-run README section", "troubleshooting entries", "Confirm probe", "Confirm wipe", "remainder row", "README repository file list"):
+            self.assertIn(item, todo)
 
 
 if __name__ == "__main__":

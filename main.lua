@@ -2155,10 +2155,10 @@ local function renderRecommendations()
     end
     addHeader("Recs", "Controls (bottom bar, left to right)")
     addRow("Recs", "info", "Run All — scan again now; refused while startup, a scan, or a Probe runs")
-    addRow("Recs", "info", "Probe — click twice within 5 s; briefly changes local WalkSpeed, JumpPower, HipHeight")
+    addRow("Recs", "info", "Probe — click twice within 5 s: first arms Confirm probe; next raises WalkSpeed +20%, JumpPower +50%, HipHeight +3 for 2 s each, then restores unchanged values")
     addRow("Recs", "info", "Live: Off / On / Paused — opt-in local observer; Pause tries to remove it")
     addRow("Recs", "info", "JSON — copy the current snapshot to the clipboard; nothing is uploaded")
-    addRow("Recs", "info", "Wipe — click twice within 3 s; clears memory and tries to delete the saved file")
+    addRow("Recs", "info", "Wipe — click twice within 3 s: first arms Confirm wipe; next stops Live, clears memory and pending outcome monitors, and tries to delete the saved file")
     addRow("Recs", "info", "Close — stop work, clean up, save, and remove this window")
 end
 
@@ -2269,19 +2269,20 @@ local function renderComparison()
 end
 
 local function renderOutcomes()
-    addHeader("Outcomes", string.format("%d outcome(s) captured", #Outcomes.entries))
     if #Outcomes.entries == 0 then
+        addHeader("Outcomes", "Outcomes")
         addRow("Outcomes", "skip", "No outcomes yet — enable Live only in an authorized test environment")
-        addRow("Outcomes", "info", "Outcomes record client-visible changes near a remote call; cause is unknown.")
-        addRow("Outcomes", "info", "Watch for: teleport-back, WalkSpeed reset, HP drop, tool removal, GUI change.")
+        addRow("Outcomes", "info", "Outcomes record client-visible changes within 4 s of a name-matched remote call; cause is unknown.")
+        addRow("Outcomes", "info", "Recorded changes: position >15 studs, WalkSpeed, JumpPower, HipHeight, health drop, tool removal, PlayerGui count, character removed.")
         return
     end
+    addHeader("Outcomes", string.format("%d outcome(s) captured", #Outcomes.entries))
     for i = #Outcomes.entries, 1, -1 do
         local e = Outcomes.entries[i]
         local lvl = "info"
         for _, c in ipairs(e.consequences) do
             if c:find("kick") or c:find("teleport") then lvl = "fail" break end
-            if c:find("WalkSpeed") or c:find("JumpPower") or c:find("health") then lvl = "warn" end
+            if c:find("WalkSpeed") or c:find("JumpPower") or c:find("HipHeight") or c:find("health") then lvl = "warn" end
         end
         addRow("Outcomes", lvl, string.format("%s  →  %s", e.remote, table.concat(e.consequences, " · ")),
             os.date("%H:%M:%S", e.at))
@@ -2310,8 +2311,12 @@ local function renderDetections()
     end
     table.sort(all, function(a, b) return (a.f.weight or 0) > (b.f.weight or 0) end)
 
+    if #all == 0 then
+        addHeader("Detections", "Detections")
+        addRow("Detections", "ok", "No active detections")
+        return
+    end
     addHeader("Detections", string.format("%d reviewable · click: reputation, Shift-click: baseline", #all))
-    if #all == 0 then addRow("Detections", "ok", "No active detections"); return end
     for i = 1, math.min(60, #all) do
         local it = all[i]
         local key = findingKey(it.cat, it.f)
@@ -2351,6 +2356,9 @@ local function renderDetections()
                 renderAll()
                 if not saved then reportFailure("detections save failed", saveErr) end
             end)
+    end
+    if #all > 60 then
+        addRow("Detections", "info", string.format("  … and %d more detections not shown", #all - 60))
     end
     addHeader("Detections", "Baseline controls")
     addRow("Detections", "info", "Shift-click any row to mark/unmark baseline (excluded from score).")
@@ -2588,7 +2596,7 @@ local function runAutoProbes()
     AutoProbe.running = true
     AutoProbe.cancelRequested = false
     AutoProbe.results = {}
-    titleLabel.Text = "  Anticheat Probe v7 — probing authorized test state..."
+    titleLabel.Text = "  Anticheat Probe v7 — Probe running: WalkSpeed +20%, JumpPower +50%, HipHeight +3, 2 s each; restoring only unchanged values..."
 
     local runOk, runErr = pcall(function()
         local char, _, hum = getCharacterParts()
@@ -2854,11 +2862,14 @@ probeBtn.MouseButton1Click:Connect(function()
         probeArmedUntil = os.clock() + 5
         probeArmToken = probeArmToken + 1
         local token = probeArmToken
-        probeBtn.Text = "Confirm?"
+        local armedText = "  Anticheat Probe v7 — Probe armed: click Confirm probe within 5 s to raise local WalkSpeed by 20%, JumpPower by 50%, and HipHeight by 3, one at a time for 2 s each (about 7 s total); each value is restored only if the same character is active and the value still equals the probe value."
+        probeBtn.Text = "Confirm probe"
+        titleLabel.Text = armedText
         task.delay(5, function()
             if token == probeArmToken and not AutoProbe.running and probeBtn.Parent then
                 probeArmedUntil = 0
                 probeBtn.Text = "Probe"
+                if titleLabel.Text == armedText then titleLabel.Text = "  Anticheat Probe v7" end
             end
         end)
         return
@@ -2923,11 +2934,14 @@ wipeBtn.MouseButton1Click:Connect(function()
         wipeArmedUntil = os.clock() + 3
         wipeArmToken = wipeArmToken + 1
         local token = wipeArmToken
-        wipeBtn.Text = "Sure?"
+        local armedText = "  Anticheat Probe v7 — Wipe armed: click Confirm wipe within 3 s to stop Live, clear in-memory data and pending outcome monitors, and try to delete the saved file for this place."
+        wipeBtn.Text = "Confirm wipe"
+        titleLabel.Text = armedText
         task.delay(3, function()
             if token == wipeArmToken and not shutdownRequested and wipeBtn.Parent then
                 wipeArmedUntil = 0
                 wipeBtn.Text = "Wipe"
+                if titleLabel.Text == armedText then titleLabel.Text = "  Anticheat Probe v7" end
             end
         end)
         return
@@ -2940,6 +2954,7 @@ wipeBtn.MouseButton1Click:Connect(function()
         task.delay(1, function() if wipeBtn.Parent and wipeBtn.Text == "Busy" then wipeBtn.Text = "Wipe" end end)
         return
     end
+    wipeBtn.Text = "Wiping..."
     local hookDetached = true
     if liveOn or Profiler.installed or Profiler.detachFailed then hookDetached = stopLive() end
     Outcomes.generation = Outcomes.generation + 1
@@ -2966,6 +2981,8 @@ wipeBtn.MouseButton1Click:Connect(function()
     if not hookDetached then issues[#issues+1] = "observer could not be detached; reload the client" end
     if #issues > 0 then
         titleLabel.Text = "In-memory data cleared; " .. table.concat(issues, "; ") .. "."
+    else
+        titleLabel.Text = "  Anticheat Probe v7 — in-memory data cleared; no saved snapshot remains"
     end
     task.wait(1)
     if wipeBtn.Parent then wipeBtn.Text = "Wipe" end

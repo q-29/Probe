@@ -1,2 +1,15 @@
 __pycache__/
 *.py[cod]
+.pytest_cache/
+*.tmp
+*.temp
+*.log
+*.patch
+*.diff
+*.bak
+*.orig
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
