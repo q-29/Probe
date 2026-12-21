@@ -51,6 +51,10 @@ local MAX_OUTCOME_TEXT = 300
 local MAX_TIMESTAMP = 4102444800
 local MAX_REMOTES = 128
 local MAX_OUTCOME_MONITORS = 16
+local MAX_SCAN_INSTANCES = 5000
+local MAX_SCAN_SECONDS = 2
+local MAX_GLOBAL_KEYS = 2000
+local MAX_CALL_ARGS = 16
 local function safe(fn, ...)
     local ok, result = pcall(fn, ...)
     if ok then return result end
@@ -71,7 +75,10 @@ local function hasExistingProbeGui()
         if type(children) ~= "table" then
             failed = true
         else
+            local checked = 0
             for _, child in ipairs(children) do
+                if checked >= MAX_SCAN_INSTANCES then break end
+                checked = checked + 1
                 local name = safe(function() return child.Name end)
                 if type(name) == "string" and name:sub(1, #"ACProbeV7_") == "ACProbeV7_" then return true end
             end
@@ -203,9 +210,11 @@ local function runCompat()
         {"getconnections", "signal", 3, function()
             if type(getconnections) ~= "function" then return false, "missing" end
             local conn = RunService.Heartbeat:Connect(function() end)
-            task.wait()
+            local waitOk, waitErr = pcall(task.wait)
             local ok, list = pcall(getconnections, RunService.Heartbeat)
-            conn:Disconnect()
+            local disconnectOk, disconnectErr = pcall(function() conn:Disconnect() end)
+            if not disconnectOk then return false, "disconnect failed: " .. tostring(disconnectErr) end
+            if not waitOk then return false, "wait failed: " .. tostring(waitErr) end
             if not ok or type(list) ~= "table" then return false, "threw" end
             return #list > 0, "count=" .. #list
         end},
@@ -238,12 +247,29 @@ local function runCompat()
         end},
         {"decompile", "script", 3, function()
             if type(decompile) ~= "function" then return false, "missing" end
-            for _, d in ipairs(game:GetDescendants()) do
-                if d:IsA("LocalScript") then
+            local descOk, descs = pcall(function() return game:GetDescendants() end)
+            if not descOk or type(descs) ~= "table" then
+                return false, "scan failed: " .. tostring(descs)
+            end
+            local checked, skipped, firstErr = 0, 0, nil
+            for _, d in ipairs(descs) do
+                if checked >= MAX_SCAN_INSTANCES then
+                    return false, "stopped after " .. checked .. " instances; remaining descendants skipped"
+                end
+                checked = checked + 1
+                local itemOk, isLocal = pcall(function() return d:IsA("LocalScript") end)
+                if not itemOk then
+                    skipped = skipped + 1
+                    firstErr = firstErr or tostring(isLocal)
+                elseif isLocal then
                     local ok, src = pcall(decompile, d)
-                    if ok and type(src) == "string" and #src > 0 then return true, "ok (" .. #src .. " chars)" end
+                    if ok and type(src) == "string" and #src > 0 then
+                        local suffix = skipped > 0 and ("; " .. skipped .. " instance(s) skipped") or ""
+                        return true, "ok (" .. #src .. " chars" .. suffix .. ")"
+                    end
                 end
             end
+            if skipped > 0 then return false, "no testable; " .. skipped .. " instance(s) skipped: " .. tostring(firstErr) end
             return false, "no testable"
         end},
         {"debug.getinfo", "reflection", 3, function()
@@ -444,7 +470,10 @@ local function fingerprintEvidence()
         end
     end
     if type(globalEnv) == "table" then
+        local seen = 0
         for k in pairs(globalEnv) do
+            if seen >= MAX_GLOBAL_KEYS then break end
+            seen = seen + 1
             if type(k) == "string" then globals[#globals+1] = k:lower() end
         end
     end
@@ -507,7 +536,7 @@ end
 local Stealth = {tests = {}, score = 0, total = 0}
 
 local function isC(fn)
-    if typeof(fn) ~= "function" then return false end
+    if type(fn) ~= "function" then return false end
     if type(iscclosure) == "function" then return iscclosure(fn) end
     if debug and debug.getinfo then
         local ok, info = pcall(debug.getinfo, fn)
@@ -532,7 +561,7 @@ local function runStealth()
     local mt = features.getrawmetatable and safe(getrawmt, game) or nil
     if mt then
         local fn = rawget(mt, "__namecall")
-        if typeof(fn) == "function" then
+        if type(fn) == "function" then
             add("Current __namecall implementation", isC(fn), isC(fn) and "native function" or "Lua function; heuristic only", 3)
         end
     else
@@ -541,7 +570,7 @@ local function runStealth()
     -- 2. Do our upvalues reveal us?
     if mt then
         local fn = rawget(mt, "__namecall")
-        if typeof(fn) == "function" and not isC(fn) and debug and debug.getupvalue then
+        if type(fn) == "function" and not isC(fn) and debug and debug.getupvalue then
             local revealing = 0
             local i = 1
             while i <= 10 do
@@ -1023,7 +1052,11 @@ local function mergeLoadedOutcomes(loaded)
             end
         end
     end
-    while #Outcomes.entries > Outcomes.MAX do table.remove(Outcomes.entries, 1) end
+    local excess = #Outcomes.entries - Outcomes.MAX
+    for _ = 1, excess do
+        if #Outcomes.entries <= Outcomes.MAX then break end
+        table.remove(Outcomes.entries, 1)
+    end
 end
 
 local function mergeLoaded(loaded)
@@ -1083,7 +1116,12 @@ local function getCharSnapshot()
         hp = hum.Health,
         tools = (function()
             local t = {}
-            for _, c in ipairs(char:GetChildren()) do if c:IsA("Tool") then table.insert(t, c.Name) end end
+            local checked = 0
+            for _, c in ipairs(char:GetChildren()) do
+                if checked >= MAX_SCAN_INSTANCES then break end
+                checked = checked + 1
+                if c:IsA("Tool") then table.insert(t, c.Name) end
+            end
             return t
         end)(),
         guiCount = (function()
@@ -1096,17 +1134,20 @@ end
 function Outcomes.startMonitor(remoteName)
     if shutdownRequested or Outcomes.active[remoteName] then return end
     if countKeys(Outcomes.active) >= MAX_OUTCOME_MONITORS then return end
-    local base = getCharSnapshot()
-    if not base then return end
+    local baseOk, base = pcall(getCharSnapshot)
+    if not baseOk or not base then return end
     local generation = Outcomes.generation
     Outcomes.active[remoteName] = {startT=os.clock(), baseline=base, generation=generation}
 
     task.spawn(function()
         local start = os.clock()
         local consequences = {}
+        local attempts = 0
+        local maxAttempts = math.ceil(Outcomes.monitorSeconds / 0.2) + 1
         local loopOk = pcall(function()
-            while os.clock() - start < Outcomes.monitorSeconds
+            while os.clock() - start < Outcomes.monitorSeconds and attempts < maxAttempts
                and not shutdownRequested and generation == Outcomes.generation do
+                attempts = attempts + 1
                 task.wait(0.2)
                 if shutdownRequested or generation ~= Outcomes.generation then break end
                 local cur = getCharSnapshot()
@@ -1224,9 +1265,11 @@ end
 
 local function argShape(args)
     local parts = {}
-    local count = args.n or #args
+    local actual = args.n or #args
+    if type(actual) ~= "number" or actual < 0 then actual = 0 end
+    local count = math.min(math.floor(actual), MAX_CALL_ARGS)
     for i = 1, count do
-        local v = args[i]; local t = typeof(v)
+        local v = args[i]; local t = type(v)
         if t == "table" then
             local ks = {}
             local truncated = false
@@ -1237,9 +1280,10 @@ local function argShape(args)
             table.sort(ks)
             if truncated then ks[#ks+1] = "..." end
             parts[i] = "{" .. table.concat(ks, ",") .. "}"
-        elseif t == "Instance" then parts[i] = "I:" .. v.ClassName
+        elseif typeof(v) == "Instance" then parts[i] = "I:" .. v.ClassName
         else parts[i] = t end
     end
+    if actual > count then parts[#parts+1] = "..." end
     local shape = table.concat(parts, "|")
     if #shape > 400 then shape = shape:sub(1, 400) .. "..." end
     return shape
@@ -1314,7 +1358,8 @@ end
 local function callstackTrace()
     if not debug or type(debug.getinfo) ~= "function" then return nil end
     local ourSource = "=[unknown]"
-    pcall(function() ourSource = debug.info(1, "s") end)
+    local infoOk, ownInfo = pcall(debug.getinfo, 1, "S")
+    if infoOk and type(ownInfo) == "table" and type(ownInfo.source) == "string" then ourSource = ownInfo.source end
     for i = 3, 15 do
         local ok, info = pcall(debug.getinfo, i, "Slf")
         if not ok or not info then break end
@@ -1441,10 +1486,10 @@ local function classifyArch()
     end
     Arch.reasons = {}
     local score = 0
-    if hooks > 0 then score = score + 2; table.insert(Arch.reasons, hooks .. " Lua hook(s)") end
+    if hooks > 0 then score = score + 2; table.insert(Arch.reasons, hooks .. " metatable function finding(s) (heuristic; cause not established)") end
     if conns > 0 then score = score + 2; table.insert(Arch.reasons, conns .. " high-connection signal(s)") end
     if remotes > 0 then score = score + 1; table.insert(Arch.reasons, remotes .. " name-matched remote(s)") end
-    if correlated > 0 then score = score + 3; table.insert(Arch.reasons, correlated .. " behavioral correlation(s)") end
+    if correlated > 0 then score = score + 3; table.insert(Arch.reasons, correlated .. " behavioral co-occurrence observation(s) (not cause)") end
     if sources > 0 then score = score + 2; table.insert(Arch.reasons, sources .. " source match(es)") end
     if score == 0 then Arch.classification, Arch.confidence = "No signals observed", "low"
     elseif hooks > 0 or sources > 0 then
@@ -1509,7 +1554,7 @@ local function generateRecommendations()
 
     -- From architecture
     if Arch.classification == "Client-side signals" then
-        table.insert(Recommendations.items, {priority="info", text="Client-side signals found. Review the matched hooks and source before assigning an owner."})
+        table.insert(Recommendations.items, {priority="info", text="Client-side signals found. Review the matched hook-check and source evidence before assigning an owner."})
     elseif Arch.classification == "Remote/state co-occurrence" then
         table.insert(Recommendations.items, {priority="info", text="Remote calls and state changes co-occurred. This does not establish validation or causation."})
     end
@@ -1581,117 +1626,219 @@ local function anyMatch(str, list)
     return nil
 end
 
+local scanPlaceId = nil
+local function scanStopReason()
+    if shutdownRequested then return "shutdown" end
+    if scanPlaceId ~= nil then
+        local ok, now = pcall(function() return game.PlaceId end)
+        if ok and now ~= scanPlaceId then return "place" end
+    end
+    return nil
+end
+local function scanBudgetSpent(startedAt, count)
+    return count >= MAX_SCAN_INSTANCES or (os.clock() - startedAt) >= MAX_SCAN_SECONDS
+end
+local function functionSource(fn)
+    if not debug or type(debug.getinfo) ~= "function" then return nil end
+    local ok, info = pcall(debug.getinfo, fn, "S")
+    if ok and type(info) == "table" and type(info.source) == "string" then return info.source end
+    return nil
+end
+
 local function probe_hooks()
     if not (features.getrawmetatable and features.setreadonly) then
         push("hooks", "skip", 0, "Skipped: compat failed"); return
     end
-    for _, t in ipairs({{name="game",obj=game}, {name="Instance",obj=Instance.new("Part")},
-                         {name="Humanoid",obj=Instance.new("Humanoid")}, {name="Player",obj=player}}) do
+    local targets = {{name="game", obj=game}, {name="Player", obj=player}}
+    local wsOk, ws = pcall(function() return game:GetService("Workspace") end)
+    if wsOk and ws then table.insert(targets, {name="Workspace", obj=ws}) end
+    local charOk, char = pcall(function() return player.Character end)
+    if charOk and char then
+        local humOk, hum = pcall(function() return char:FindFirstChildOfClass("Humanoid") end)
+        if humOk and hum then table.insert(targets, {name="Humanoid", obj=hum}) end
+    end
+    local skipped, firstErr, checked, observed = 0, nil, 0, 0
+    local stopped = false
+    for _, t in ipairs(targets) do
+        if scanStopReason() then stopped = true; break end
         local ok, mt = pcall(getrawmt, t.obj)
-        if ok and mt then
+        if not ok or type(mt) ~= "table" then
+            skipped = skipped + 1
+            firstErr = firstErr or tostring(mt)
+        else
             for _, key in ipairs({"__namecall", "__index", "__newindex"}) do
-                local fn = rawget(mt, key)
-                if typeof(fn) == "function" and not isC(fn) then
-                    local names = {}
-                    if debug and debug.getupvalue then
-                        local i = 1
-                        while i <= 40 do
-                            local ok2, n = pcall(debug.getupvalue, fn, i)
-                            if not ok2 or n == nil then break end
-                            if type(n) == "string" and not n:match("^%(") then table.insert(names, n) end
-                            i = i + 1
-                        end
-                    end
-                    local src = safe(function() return debug.info(fn, "s") end)
-                    local label = string.format("%s.%s — Lua function (hooked)", t.name, key)
-                    if src then label = label .. " source=" .. tostring(src) end
-                    if #names > 0 then label = label .. " upvalues=" .. table.concat(names, ",") end
-                    local attributed, weight = "unknown", 8
-                    for _, kw in ipairs({"reportremote","detectioncallback","flagcallback","kickcallback"}) do
-                        for _, n in ipairs(names) do
-                            if n:lower():find(kw, 1, true) then attributed, weight = "likely AC (upvalue '" .. n .. "')", 25 break end
-                        end
-                        if attributed ~= "unknown" then break end
-                    end
-                    if attributed == "unknown" then
-                        for _, kw in ipairs({"oldnamecall","orig_namecall","original","hooktarget"}) do
-                            for _, n in ipairs(names) do
-                                if n:lower():find(kw, 1, true) then attributed, weight = "likely executor (upvalue '" .. n .. "')", 2 break end
+                if scanStopReason() then stopped = true; break end
+                local keyOk, fn = pcall(rawget, mt, key)
+                if not keyOk then
+                    skipped = skipped + 1
+                    firstErr = firstErr or tostring(fn)
+                else
+                    checked = checked + 1
+                    if type(fn) == "function" and not isC(fn) then
+                        observed = observed + 1
+                        local names = {}
+                        if debug and debug.getupvalue then
+                            local i = 1
+                            while i <= 40 do
+                                local ok2, n = pcall(debug.getupvalue, fn, i)
+                                if not ok2 or n == nil then break end
+                                if type(n) == "string" and not n:match("^%(") then table.insert(names, n) end
+                                i = i + 1
                             end
-                            if attributed ~= "unknown" then break end
                         end
-                    end
-                    if features.decompile and typeof(fn) == "function" then
-                        local dsrc = safe(decompile, fn)
-                        if dsrc then
-                            local kw = anyMatch(dsrc, SIG.source)
-                            if kw then attributed, weight = "source keyword matched '" .. kw .. "'", 12 end
+                        local src = safe(function() return functionSource(fn) end)
+                        local label = string.format("%s.%s — non-C Lua function (heuristic; cause not established)", t.name, key)
+                        if src then label = label .. " source=" .. tostring(src) end
+                        if #names > 0 then label = label .. " upvalues=" .. table.concat(names, ",") end
+                        local attributed, weight = "owner not established", 8
+                        for _, kw in ipairs({"reportremote","detectioncallback","flagcallback","kickcallback"}) do
+                            for _, n in ipairs(names) do
+                                if n:lower():find(kw, 1, true) then attributed, weight = "likely AC (upvalue '" .. n .. "')", 25 break end
+                            end
+                            if attributed ~= "owner not established" then break end
                         end
+                        if attributed == "owner not established" then
+                            for _, kw in ipairs({"oldnamecall","orig_namecall","original","hooktarget"}) do
+                                for _, n in ipairs(names) do
+                                    if n:lower():find(kw, 1, true) then attributed, weight = "likely executor (upvalue '" .. n .. "')", 2 break end
+                                end
+                                if attributed ~= "owner not established" then break end
+                            end
+                        end
+                        if features.decompile then
+                            local dsrc = safe(decompile, fn)
+                            if dsrc then
+                                local kw = anyMatch(dsrc, SIG.source)
+                                if kw then attributed, weight = "source keyword matched '" .. kw .. "'", 12 end
+                            end
+                        end
+                        push("hooks", weight >= 20 and "fail" or (weight >= 5 and "warn" or "info"),
+                            weight, label .. " — " .. attributed)
                     end
-                    push("hooks", weight >= 20 and "fail" or (weight >= 5 and "warn" or "info"),
-                        weight, label .. " — " .. attributed)
                 end
             end
         end
+        if stopped then break end
     end
+    if stopped then
+        push("hooks", "info", 0, string.format("Hook check stopped after reading %d target key(s); remaining targets/keys skipped", checked))
+    end
+    if skipped > 0 then
+        push("hooks", "warn", 0, string.format("Hook check skipped %d target/key read(s); first error: %s", skipped, tostring(firstErr)))
+    end
+    push("hooks", "info", 0, string.format("Hook check read %d target key(s), observed %d non-C function(s), skipped %d read(s)", checked, observed, skipped))
 end
 
 local function probe_remotes()
+    local startedAt = os.clock()
     local ok, descs = pcall(function() return ReplicatedStorage:GetDescendants() end)
-    if not ok then push("remotes", "fail", 5, "RS scan failed"); return end
-    local hits, total = 0, 0
+    if not ok or type(descs) ~= "table" then
+        push("remotes", "fail", 5, "ReplicatedStorage scan failed; all ReplicatedStorage descendants skipped: " .. tostring(descs))
+        return
+    end
+    local hits, total, checked, skipped, firstErr = 0, 0, 0, 0, nil
+    local stopped = false
     for _, d in ipairs(descs) do
-        if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") or d:IsA("UnreliableRemoteEvent") then
-            total = total + 1
-            local kw = anyMatch(d.Name, SIG.remote)
-            if kw then
-                hits = hits + 1
-                if hits <= 30 then
-                    local p = Profiler.remotes[d.Name]
-                    local info = p and string.format(" | %d calls", p.calls) or ""
-                    push("remotes", "warn", 4,
-                        string.format("'%s' [%s] at %s (kw: %s)%s", d.Name, d.ClassName, pathOf(d), kw, info),
-                        {remoteName = d.Name})
+        if scanBudgetSpent(startedAt, checked) or scanStopReason() then stopped = true; break end
+        checked = checked + 1
+        local itemOk, itemErr = pcall(function()
+            if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") or d:IsA("UnreliableRemoteEvent") then
+                total = total + 1
+                local kw = anyMatch(d.Name, SIG.remote)
+                if kw then
+                    hits = hits + 1
+                    if hits <= 30 then
+                        local p = Profiler.remotes[d.Name]
+                        local info = p and string.format(" | %d calls", p.calls) or ""
+                        push("remotes", "warn", 4,
+                            string.format("'%s' [%s] at %s (kw: %s)%s", d.Name, d.ClassName, pathOf(d), kw, info),
+                            {remoteName = d.Name})
+                    end
                 end
             end
+        end)
+        if not itemOk then
+            skipped = skipped + 1
+            firstErr = firstErr or tostring(itemErr)
         end
     end
-    if total == 0 then push("remotes", "skip", 0, "No remotes in RS")
-    elseif hits == 0 then push("remotes", "ok", 0, string.format("%d remotes, no name matches", total))
-    elseif hits > 30 then push("remotes", "warn", 2, string.format("... and %d more", hits - 30)) end
+    if stopped then
+        push("remotes", "info", 0, string.format("Scan stopped after checking %d of %d ReplicatedStorage descendant(s); remaining descendants skipped", checked, #descs))
+    end
+    if skipped > 0 then
+        push("remotes", "warn", 0, string.format("Skipped %d ReplicatedStorage descendant(s) after read errors; first error: %s", skipped, tostring(firstErr)))
+    end
+    if total == 0 and checked == 0 and not stopped and skipped == 0 then
+        push("remotes", "skip", 0, "No remotes in RS")
+    elseif total == 0 then
+        push("remotes", "skip", 0, string.format("No remotes observed in %d checked ReplicatedStorage descendant(s)%s", checked, stopped and "; scan stopped early" or ""))
+    elseif hits == 0 then
+        push("remotes", "ok", 0, string.format("%d remotes, no name matches", total))
+    elseif hits > 30 then
+        push("remotes", "warn", 2, string.format("%d more remote name matches not shown (total %d matches across %d remotes)", hits - 30, hits, total))
+    end
 end
 
 local function probe_scripts()
-    local roots = {
-        player:FindFirstChild("PlayerScripts"), player:FindFirstChild("PlayerGui"),
-        game:FindFirstChild("StarterPlayer"), game:FindFirstChild("StarterGui"),
-        game:FindFirstChild("StarterPack"),
+    local startedAt = os.clock()
+    local rootSpecs = {
+        {player, "PlayerScripts"}, {player, "PlayerGui"},
+        {game, "StarterPlayer"}, {game, "StarterGui"}, {game, "StarterPack"},
     }
+    local roots = {}
+    local rootSkipped, rootErr = 0, nil
+    for _, spec in ipairs(rootSpecs) do
+        local ok, root = pcall(function() return spec[1]:FindFirstChild(spec[2]) end)
+        if ok and root then roots[#roots+1] = root
+        elseif not ok then rootSkipped = rootSkipped + 1; rootErr = rootErr or tostring(root) end
+    end
     local scanned, nameHits, srcHits = 0, 0, 0
+    local checked, skipped, firstErr, sourceSkipped, firstSourceErr = 0, 0, nil, 0, nil
+    local stopped = false
     local budget = 40
     for _, root in ipairs(roots) do
-        if root then
-            local ok, descs = pcall(function() return root:GetDescendants() end)
-            if ok then
-                for _, d in ipairs(descs) do
+        if scanBudgetSpent(startedAt, checked) or scanStopReason() then stopped = true; break end
+        local ok, descs = pcall(function() return root:GetDescendants() end)
+        if not ok or type(descs) ~= "table" then
+            skipped = skipped + 1
+            firstErr = firstErr or tostring(descs)
+        else
+            for _, d in ipairs(descs) do
+                if scanBudgetSpent(startedAt, checked) or scanStopReason() then stopped = true; break end
+                checked = checked + 1
+                local itemOk, itemErr = pcall(function()
                     if d:IsA("BaseScript") then
                         scanned = scanned + 1
+                        local path = pathOf(d)
                         local kw = anyMatch(d.Name, SIG.script)
                         if kw then
                             nameHits = nameHits + 1
                             if nameHits <= 25 then
                                 push("scripts", "warn", 3,
-                                    string.format("'%s' (%s) at %s (kw: %s)", d.Name, d.ClassName, pathOf(d), kw),
-                                    {scriptPath = pathOf(d)})
+                                    string.format("'%s' (%s) at %s (kw: %s)", d.Name, d.ClassName, path, kw),
+                                    {scriptPath = path})
                             end
                         end
                         if features.decompile and budget > 0 and d:IsA("LocalScript") then
                             budget = budget - 1
-                            local path = pathOf(d)
                             local fnSrc
                             if type(getscriptclosure) == "function" then
                                 local okC, fn = pcall(getscriptclosure, d)
-                                if okC and typeof(fn) == "function" then fnSrc = safe(decompile, fn) end
+                                if okC and type(fn) == "function" then
+                                    local okD, sourceText = pcall(decompile, fn)
+                                    if okD and type(sourceText) == "string" then
+                                        fnSrc = sourceText
+                                    else
+                                        sourceSkipped = sourceSkipped + 1
+                                        firstSourceErr = firstSourceErr or (okD and ("decompile returned " .. type(sourceText)) or tostring(sourceText))
+                                    end
+                                else
+                                    sourceSkipped = sourceSkipped + 1
+                                    firstSourceErr = firstSourceErr or (okC and ("getscriptclosure returned " .. type(fn)) or tostring(fn))
+                                end
+                            else
+                                sourceSkipped = sourceSkipped + 1
+                                firstSourceErr = firstSourceErr or "getscriptclosure unavailable"
                             end
                             if fnSrc then
                                 local kw2 = anyMatch(fnSrc, SIG.source)
@@ -1704,16 +1851,34 @@ local function probe_scripts()
                             end
                         end
                     end
+                end)
+                if not itemOk then
+                    skipped = skipped + 1
+                    firstErr = firstErr or tostring(itemErr)
                 end
             end
         end
+        if stopped then break end
     end
-    if scanned == 0 then push("scripts", "skip", 0, "No scripts under roots")
-    else push("scripts", "info", 0, string.format("%d scanned, %d name, %d source", scanned, nameHits, srcHits)) end
+    if stopped then
+        push("scripts", "info", 0, string.format("Script scan stopped after checking %d script-root descendant(s); remaining roots/descendants skipped", checked))
+    end
+    if rootSkipped > 0 then
+        push("scripts", "warn", 0, string.format("Skipped %d script root lookup(s); their descendants not checked; first error: %s", rootSkipped, tostring(rootErr)))
+    end
+    if skipped > 0 then
+        push("scripts", "warn", 0, string.format("Skipped %d script scan item(s) after read errors; first error: %s", skipped, tostring(firstErr)))
+    end
+    if sourceSkipped > 0 then
+        push("scripts", "warn", 0, string.format("Skipped source read for %d LocalScript(s); first error: %s", sourceSkipped, tostring(firstSourceErr)))
+    end
+    if scanned == 0 then push("scripts", "skip", 0, string.format("No scripts observed in %d checked descendant(s)", checked))
+    else push("scripts", "info", 0, string.format("%d BaseScripts checked across %d descendant(s), %d name matches, %d source matches", scanned, checked, nameHits, srcHits)) end
 end
 
 local function probe_character()
-    local char = player.Character
+    local charOk, char = pcall(function() return player.Character end)
+    if not charOk then push("character", "fail", 5, "Character scan failed; character checks skipped: " .. tostring(char)); return end
     if not char then push("character", "skip", 0, "Character not spawned"); return end
     local allowed = {
         Head=true, Torso=true, ["Left Arm"]=true, ["Right Arm"]=true, ["Left Leg"]=true, ["Right Leg"]=true,
@@ -1721,78 +1886,201 @@ local function probe_character()
         LeftHand=true, RightUpperArm=true, RightLowerArm=true, RightHand=true, LeftUpperLeg=true,
         LeftLowerLeg=true, LeftFoot=true, RightUpperLeg=true, RightLowerLeg=true, RightFoot=true, Handle=true,
     }
-    local extra, hidden = 0, 0
-    for _, inst in ipairs(char:GetChildren()) do
-        if inst:IsA("BasePart") and not allowed[inst.Name] then
+    local startedAt = os.clock()
+    local childrenOk, children = pcall(function() return char:GetChildren() end)
+    if not childrenOk or type(children) ~= "table" then
+        push("character", "fail", 5, "Character child scan failed; all character children skipped: " .. tostring(children))
+        return
+    end
+    local extra, hidden, checked, skipped, firstErr = 0, 0, 0, 0, nil
+    local stopped = false
+    for _, inst in ipairs(children) do
+        if scanBudgetSpent(startedAt, checked) or scanStopReason() then stopped = true; break end
+        checked = checked + 1
+        local itemOk, info = pcall(function()
+            if not inst:IsA("BasePart") then return nil end
+            local name = inst.Name
+            if allowed[name] then return nil end
+            return {
+                name = name,
+                class = inst.ClassName,
+                path = pathOf(inst),
+                transparency = inst.Transparency,
+                canCollide = inst.CanCollide,
+            }
+        end)
+        if not itemOk then
+            skipped = skipped + 1
+            firstErr = firstErr or tostring(info)
+        elseif type(info) == "table" then
             extra = extra + 1
             if extra <= 8 then
-                push("character", "warn", 4, string.format("Non-body part '%s'", inst.Name))
+                push("character", "warn", 4,
+                    string.format("Unexpected character part '%s' [%s] at %s", info.name, info.class, info.path))
             end
-            if inst.Transparency >= 1 and inst.CanCollide == false then
+            if info.transparency >= 1 and info.canCollide == false then
                 hidden = hidden + 1
-                push("character", "warn", 6, "Hidden non-colliding part '" .. inst.Name .. "'")
+                if hidden <= 8 then
+                    push("character", "warn", 6,
+                        string.format("Non-colliding fully transparent character part '%s' [%s] at %s (Transparency=%s CanCollide=%s)",
+                            info.name, info.class, info.path, tostring(info.transparency), tostring(info.canCollide)))
+                end
             end
         end
     end
-    local hum = char:FindFirstChildOfClass("Humanoid")
-    if hum then
-        push("character", "info", 0, string.format("WS=%s JP=%s HipH=%s",
-            tostring(hum.WalkSpeed), tostring(hum.JumpPower), tostring(hum.HipHeight or "?")))
-        if hum.WalkSpeed > 32 then push("character", "warn", 6, "WalkSpeed > 32") end
+    if stopped then
+        push("character", "info", 0, string.format("Character scan stopped after checking %d of %d child(ren); remaining children skipped", checked, #children))
+    end
+    if skipped > 0 then
+        push("character", "warn", 0, string.format("Character scan skipped %d child/read item(s); first error: %s", skipped, tostring(firstErr)))
+    end
+    if extra > 8 then
+        push("character", "info", 0, string.format("%d more unexpected character part(s) not listed (total %d)", extra - 8, extra))
+    end
+    if hidden > 8 then
+        push("character", "info", 0, string.format("%d more non-colliding transparent part(s) not listed (total %d)", hidden - 8, hidden))
+    end
+    local humOk, hum = pcall(function() return char:FindFirstChildOfClass("Humanoid") end)
+    if not humOk then
+        push("character", "warn", 0, "Humanoid lookup failed; Humanoid checks skipped: " .. tostring(hum))
+    elseif hum then
+        local readOk, ws, jp, hh = pcall(function() return hum.WalkSpeed, hum.JumpPower, hum.HipHeight end)
+        if not readOk then
+            push("character", "warn", 0, "Humanoid property read failed; WalkSpeed/JumpPower/HipHeight checks skipped: " .. tostring(ws))
+        else
+            push("character", "info", 0, string.format("WS=%s JP=%s HipH=%s",
+                tostring(ws), tostring(jp), tostring(hh ~= nil and hh or "?")))
+            if type(ws) == "number" and ws > 32 then
+                push("character", "warn", 6, string.format("WalkSpeed observed %s (> 32)", tostring(ws)))
+            end
+        end
     else push("character", "warn", 5, "No Humanoid") end
 end
 
 local function probe_attributes()
-    local scanned, hits = 0, 0
+    local startedAt = os.clock()
+    local scanned, hits, skipped, firstErr = 0, 0, 0, nil
+    local checked = 0
+    local stopped = false
     local function scan(inst, label)
-        for name in pairs(inst:GetAttributes()) do
-            scanned = scanned + 1
-            local kw = anyMatch(name, SIG.attr)
-            if kw then
-                hits = hits + 1
-                if hits <= 25 then push("attributes", "warn", 4, string.format("%s.%s (kw: %s)", label, name, kw)) end
+        local ok, attrs = pcall(function() return inst:GetAttributes() end)
+        if not ok or type(attrs) ~= "table" then
+            skipped = skipped + 1
+            firstErr = firstErr or (label .. ": " .. tostring(attrs))
+            return
+        end
+        for name in pairs(attrs) do
+            if scanBudgetSpent(startedAt, checked) or scanStopReason() then stopped = true; break end
+            checked = checked + 1
+            if type(name) ~= "string" then
+                skipped = skipped + 1
+                firstErr = firstErr or (label .. ": non-string attribute name (" .. type(name) .. ")")
+            else
+                scanned = scanned + 1
+                local kw = anyMatch(name, SIG.attr)
+                if kw then
+                    hits = hits + 1
+                    if hits <= 25 then push("attributes", "warn", 4, string.format("%s.%s (kw: %s)", label, name, kw)) end
+                end
             end
         end
     end
-    scan(player, "Player")
-    if player.Character then scan(player.Character, "Character") end
-    push("attributes", "info", 0, string.format("%d attrs, %d hits", scanned, hits))
+    local playerOk, playerErr = pcall(scan, player, "Player")
+    if not playerOk then skipped = skipped + 1; firstErr = firstErr or ("Player scan: " .. tostring(playerErr)) end
+    if not stopped then
+        local charOk, char = pcall(function() return player.Character end)
+        if not charOk then
+            skipped = skipped + 1
+            firstErr = firstErr or ("Character read: " .. tostring(char))
+        elseif char then
+            local scanOk, scanErr = pcall(scan, char, "Character")
+            if not scanOk then skipped = skipped + 1; firstErr = firstErr or ("Character scan: " .. tostring(scanErr)) end
+        end
+    end
+    if stopped then
+        push("attributes", "info", 0, string.format("Attribute scan stopped after checking %d attribute(s); remaining attributes skipped", checked))
+    end
+    if skipped > 0 then
+        push("attributes", "warn", 0, string.format("Attribute scan skipped %d container/item read(s); first error: %s", skipped, tostring(firstErr)))
+    end
+    if hits > 25 then
+        push("attributes", "info", 0, string.format("%d more attribute name matches not shown (total %d)", hits - 25, hits))
+    end
+    push("attributes", "info", 0, string.format("%d attrs checked, %d keyword matches", scanned, hits))
 end
 
 local function probe_tags()
+    local startedAt = os.clock()
     local ok, all = pcall(function() return CollectionService:GetAllTags() end)
-    if not ok or type(all) ~= "table" then push("tags", "skip", 0, "CollectionService unavailable"); return end
-    local hits = 0
-    for _, tag in ipairs(all) do
-        local kw = anyMatch(tag, SIG.tag)
-        if kw then
-            hits = hits + 1
-            if hits <= 20 then push("tags", "warn", 3, string.format("Tag '%s' (kw: %s)", tag, kw)) end
+    if not ok or type(all) ~= "table" then
+        push("tags", "skip", 0, "CollectionService tag list unavailable; tag scan skipped: " .. tostring(all))
+        return
+    end
+    local hits, checked, skipped, firstErr = 0, 0, 0, nil
+    local stopped = false
+    for i = 1, #all do
+        if scanBudgetSpent(startedAt, checked) or scanStopReason() then stopped = true; break end
+        checked = checked + 1
+        local tagOk, tag = pcall(function() return all[i] end)
+        if not tagOk then
+            skipped = skipped + 1
+            firstErr = firstErr or tostring(tag)
+        elseif type(tag) ~= "string" then
+            skipped = skipped + 1
+            firstErr = firstErr or ("non-string tag (" .. type(tag) .. ")")
+        else
+            local kw = anyMatch(tag, SIG.tag)
+            if kw then
+                hits = hits + 1
+                if hits <= 20 then push("tags", "warn", 3, string.format("Tag '%s' (kw: %s)", tag, kw)) end
+            end
         end
     end
-    if hits == 0 then push("tags", "ok", 0, string.format("%d tags, none suspicious", #all)) end
+    if stopped then
+        push("tags", "info", 0, string.format("Tag scan stopped after checking %d of %d tag(s); remaining tags skipped", checked, #all))
+    end
+    if skipped > 0 then
+        push("tags", "warn", 0, string.format("Tag scan skipped %d item read(s); first error: %s", skipped, tostring(firstErr)))
+    end
+    if hits > 20 then
+        push("tags", "info", 0, string.format("%d more tag matches not shown (total %d)", hits - 20, hits))
+    elseif hits == 0 then
+        push("tags", "ok", 0, string.format("%d tags checked, no keyword matches", checked))
+    end
 end
 
 local function probe_connections()
-    if not features.getconnections then push("connections", "skip", 0, "getconnections failed"); return end
+    if not features.getconnections then
+        push("connections", "skip", 0, "getconnections unavailable; connection scan skipped")
+        return
+    end
     local targets = {}
-    local char = player.Character
-    if char then
-        local hum = char:FindFirstChildOfClass("Humanoid")
-        if hum then
-            table.insert(targets, {name="Humanoid.Changed", signal=hum.Changed})
-            table.insert(targets, {name="Humanoid.StateChanged", signal=hum.StateChanged})
-        end
-        local hrp = char:FindFirstChild("HumanoidRootPart")
-        if hrp then
-            table.insert(targets, {name="HRP.Touched", signal=hrp.Touched})
+    local charOk, char = pcall(function() return player.Character end)
+    if not charOk then
+        push("connections", "warn", 0, "Character read failed; character signal checks skipped: " .. tostring(char))
+    elseif char then
+        local gatherOk, gatherErr = pcall(function()
+            local hum = char:FindFirstChildOfClass("Humanoid")
+            if hum then
+                table.insert(targets, {name="Humanoid.Changed", signal=hum.Changed})
+                table.insert(targets, {name="Humanoid.StateChanged", signal=hum.StateChanged})
+            end
+            local hrp = char:FindFirstChild("HumanoidRootPart")
+            if hrp then
+                table.insert(targets, {name="HRP.Touched", signal=hrp.Touched})
+            end
+        end)
+        if not gatherOk then
+            push("connections", "warn", 0, "Some character signal targets could not be read; those checks skipped: " .. tostring(gatherErr))
         end
     end
     for _, t in ipairs(targets) do
         local ok, conns = pcall(getconnections, t.signal)
-        if ok and conns then
+        if not ok or type(conns) ~= "table" then
+            push("connections", "warn", 0, string.format("Connection check skipped for %s: %s", t.name, tostring(conns)))
+        else
             push("connections", #conns > 25 and "warn" or "ok", #conns > 25 and 4 or 0,
-                string.format("%s: %d connection(s)", t.name, #conns))
+                string.format("%s: %d connection(s) observed", t.name, #conns))
         end
     end
     if #targets == 0 then push("connections", "skip", 0, "No character signals to inspect") end
@@ -1804,7 +2092,8 @@ local function probe_behavioral()
             for field, c in pairs(p.corr) do
                 if c.total > 0 and c.matched / c.total >= 0.6 and c.matched >= 3 then
                     push("remotes", "warn", 5, string.format(
-                        "Behavioral: '%s' correlates with %s (%d/%d)", name, field, c.matched, c.total),
+                        "Behavioral: '%s' calls co-occurred with %s changes in %d/%d snapshots (observation only; cause not established)",
+                        name, field, c.matched, c.total),
                         {remoteName = name})
                 end
             end
@@ -2516,11 +2805,14 @@ local function probeOne(name, setup, teardown, waitSec)
     local cancelled = false
     if setupOk then
         local startedAt = os.clock()
-        while os.clock() - startedAt < (waitSec or 2) do
+        local attempts = 0
+        local maxAttempts = math.ceil((waitSec or 2) / 0.05) + 1
+        while os.clock() - startedAt < (waitSec or 2) and attempts < maxAttempts do
             if shutdownRequested or AutoProbe.cancelRequested then
                 cancelled = true
                 break
             end
+            attempts = attempts + 1
             task.wait(0.05)
         end
     end
@@ -2662,6 +2954,17 @@ end
 -- ============================================================
 local running = false
 local startupRunning = false
+local function waitForIdle(timeoutSeconds)
+    local limit = timeoutSeconds or 10
+    local deadline = os.clock() + limit
+    local attempts = 0
+    local maxAttempts = math.ceil(limit / 0.05) + 1
+    while (AutoProbe.running or running or startupRunning) and attempts < maxAttempts and os.clock() < deadline do
+        attempts = attempts + 1
+        task.wait(0.05)
+    end
+    return not (AutoProbe.running or running or startupRunning)
+end
 local probes = {
     {"hooks", probe_hooks, "hooks"}, {"remotes", probe_remotes, "remotes"}, {"scripts", probe_scripts, "scripts"},
     {"character", probe_character, "character"}, {"attributes", probe_attributes, "attributes"},
@@ -2676,28 +2979,43 @@ local function runAll()
     if startupRunning then notify("Run All refused: startup checks are still running"); return end
     running = true
     currentSession.scanComplete = false
+    local placeOk, scanPlace = pcall(function() return game.PlaceId end)
+    scanPlaceId = placeOk and scanPlace or nil
     local scanOk = true
+    local stopReason = nil
     local loopOk, loopErr = pcall(function()
         for i, p in ipairs(probes) do
-            if shutdownRequested then scanOk = false; break end
+            stopReason = scanStopReason()
+            if stopReason then scanOk = false; break end
             titleLabel.Text = string.format("  Anticheat Probe v7 — %d/%d: %s", i, #probes, p[1])
             local ok, err = pcall(p[2])
             if not ok then
                 scanOk = false
                 -- Crashed probes report into a declared category so the snapshot keeps them.
-                push(p[3] or p[1], "fail", 5, "Crashed: " .. tostring(err))
+                push(p[3] or p[1], "fail", 5, "Probe '" .. p[1] .. "' crashed: " .. tostring(err) .. "; remaining checks in this probe skipped")
             end
+            stopReason = scanStopReason()
+            if stopReason then scanOk = false; break end
             saveNow()
             task.wait()
         end
     end)
     if not loopOk then
         scanOk = false
-        pcall(push, "environment", "fail", 5, "Scan loop crashed: " .. tostring(loopErr))
+        pcall(push, "environment", "fail", 5, "Scan loop crashed: " .. tostring(loopErr) .. "; remaining probes skipped")
     end
+    if not stopReason then
+        stopReason = scanStopReason()
+        if stopReason then scanOk = false end
+    end
+    scanPlaceId = nil
     running = false
     currentSession.scanComplete = scanOk
-    if shutdownRequested then return end
+    if stopReason == "place" then
+        notify("Scan stopped: place changed; remaining probes skipped and results not saved")
+        return
+    end
+    if shutdownRequested or stopReason == "shutdown" then return end
     local saved, saveErr = false, nil
     local finishOk, finishErr = pcall(function()
         runStealth()
@@ -2763,7 +3081,7 @@ local function startLive()
     local generation = liveGeneration
     snapState()
     task.spawn(function()
-        while liveOn and generation == liveGeneration and not shutdownRequested do
+        while liveOn and generation == liveGeneration and not shutdownRequested and screenGui.Parent ~= nil do
             local placeOk, placeNow = pcall(function() return game.PlaceId end)
             if placeOk and placeNow ~= Profiler.placeId then
                 if not stopLive() then
@@ -2814,6 +3132,8 @@ stopLive = function()
 end
 
 local function handleObserverShutdown(reason)
+    shutdownRequested = true
+    AutoProbe.cancelRequested = true
     if viewportConn then
         pcall(function() viewportConn:Disconnect() end)
         viewportConn = nil
@@ -3008,7 +3328,12 @@ closeBtn.MouseButton1Click:Connect(function()
     AutoProbe.cancelRequested = true
     closeBtn.Text = "Stopping..."
     task.spawn(function()
-        while AutoProbe.running or running or startupRunning do task.wait(0.05) end
+        if not waitForIdle(10) then
+            closePending = false
+            closeBtn.Text = "Close"
+            notify("Close timed out while work was still stopping; click Close again")
+            return
+        end
         local detached = stopLive()
         if not detached then
             local saved, saveErr = saveNow()
@@ -3077,7 +3402,12 @@ task.spawn(function()
     closePending = true
     reportFailure("startup failed", startupErr, "see executor error output")
     task.spawn(function()
-        while AutoProbe.running or running do task.wait(0.05) end
+        if not waitForIdle(10) then
+            titleLabel.Text = "Startup failed; cleanup timed out while work was still stopping. Click Close again or reload the client."
+            closeBtn.Text = "Close"
+            closePending = false
+            return
+        end
         if stopLive() then
             clearLoadedGuard()
             moveLiveState("closed")

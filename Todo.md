@@ -10,6 +10,16 @@
 
 ## Completed
 
+### Ninth-round fixes (read-only scan safety, bounds, reporting, Luau syntax)
+
+- [x] Keep scan probes read-only: remove temporary `Instance.new` objects from `probe_hooks`, inspect existing `game`, `Workspace`, `Player`, and current `Humanoid` objects only, and keep remotes/attributes/connections/scripts as read-only lookups.
+- [x] Bound scans and waits: cap probe scans at 5,000 items or 2 seconds, bound compatibility decompile checks, global fingerprint keys, recorded call arguments, outcome monitors, and Close/startup cleanup waits (10-second timeout with attempt cap).
+- [x] Stop scans clearly on place change or GUI/game shutdown; stop Live when the GUI parent is gone; report Close timeout and let the user retry; make the Heartbeat compatibility check always attempt disconnect.
+- [x] Report only observed evidence: hook rows say non-C Lua function with source/upvalue evidence and qualified owner guesses, behavioral rows state co-occurrence with cause not established, character rows include observed values/paths, and skips include counts and first errors.
+- [x] Add per-instance and per-container `pcall` handling across probes so one bad Instance or property logs a skip row and the scan continues; report failed container reads with what was skipped.
+- [x] Fix Luau/executor syntax: use `type` for functions/plain values and `typeof` for Instances, replace `debug.info` with guarded `debug.getinfo`, and keep deprecated globals and Roblox-only local names out.
+- [x] Add round-9 source-contract tests for read-only scan calls, bounds and stop conditions, observed-evidence wording, per-item skip reporting, and Luau/executor syntax rules; update README runtime and close notes.
+
 ### Eighth-round fixes (first-run guide and honest tabs)
 
 - [x] Add a first-run README section that states what to do before the first scan, what all 10 tabs show after the scan, and that the scan does not change the character while Probe changes WalkSpeed, JumpPower, and HipHeight for 2 seconds each (about 7 seconds total).

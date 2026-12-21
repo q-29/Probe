@@ -81,7 +81,11 @@ class ReviewRegressionTests(unittest.TestCase):
     def test_close_waits_for_cleanup_before_detaching(self) -> None:
         close = section("closeBtn.MouseButton1Click:Connect", "-- 16. Kickoff")
         self.assertIn("AutoProbe.cancelRequested = true", close)
-        self.assertIn("while AutoProbe.running or running or startupRunning", close)
+        self.assertIn("if not waitForIdle(10) then", close)
+        self.assertIn('notify("Close timed out while work was still stopping; click Close again")', close)
+        idle = section("local function waitForIdle(timeoutSeconds)", "local probes = {")
+        self.assertIn("while (AutoProbe.running or running or startupRunning) and attempts < maxAttempts and os.clock() < deadline do", idle)
+        self.assertIn("task.wait(0.05)", idle)
         self.assertIn("local detached = stopLive()", close)
         self.assertIn("clearLoadedGuard()", close)
 
@@ -198,7 +202,7 @@ class ReviewRegressionTests(unittest.TestCase):
         live = section("local function startLive()", "runBtn.MouseButton1Click")
         self.assertIn("if Profiler.detachFailed then", live)
         self.assertIn("liveGeneration = liveGeneration + 1", live)
-        self.assertIn("while liveOn and generation == liveGeneration and not shutdownRequested do", live)
+        self.assertIn("while liveOn and generation == liveGeneration and not shutdownRequested and screenGui.Parent ~= nil do", live)
         stop_live = section("stopLive = function()", "runBtn.MouseButton1Click")
         self.assertIn("liveGeneration = liveGeneration + 1", stop_live)
         self.assertIn('detached and "Live: Paused" or "Detach failed"', stop_live)
@@ -216,7 +220,9 @@ class ReviewRegressionTests(unittest.TestCase):
 
     def test_profiler_shape_and_caller_cardinality_is_bounded(self) -> None:
         shape = section("local function argShape(args)", "local function recordCall(")
-        self.assertIn("local count = args.n or #args", shape)
+        self.assertIn("local actual = args.n or #args", shape)
+        self.assertIn("local count = math.min(math.floor(actual), MAX_CALL_ARGS)", shape)
+        self.assertIn("if actual > count then parts[#parts+1] = \"...\" end", shape)
         self.assertIn("if #ks >= 12 then truncated = true; break end", shape)
         self.assertIn("tostring(k):sub(1, 32)", shape)
         self.assertIn('if truncated then ks[#ks+1] = "..." end', shape)
@@ -291,8 +297,13 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertIn('if running then notify("Run All refused: a scan is already running"); return end', run_all)
         self.assertIn('if startupRunning then notify("Run All refused: startup checks are still running"); return end', run_all)
         self.assertIn("local loopOk, loopErr = pcall(function()", run_all)
-        self.assertIn('pcall(push, "environment", "fail", 5, "Scan loop crashed: " .. tostring(loopErr))', run_all)
-        self.assertIn('push(p[3] or p[1], "fail", 5, "Crashed: " .. tostring(err))', run_all)
+        self.assertIn('pcall(push, "environment", "fail", 5, "Scan loop crashed: " .. tostring(loopErr) .. "; remaining probes skipped")', run_all)
+        self.assertIn('push(p[3] or p[1], "fail", 5, "Probe \'" .. p[1] .. "\' crashed: " .. tostring(err) .. "; remaining checks in this probe skipped")', run_all)
+        self.assertIn("local placeOk, scanPlace = pcall(function() return game.PlaceId end)", run_all)
+        self.assertIn("scanPlaceId = placeOk and scanPlace or nil", run_all)
+        self.assertIn("stopReason = scanStopReason()", run_all)
+        self.assertIn('if stopReason == "place" then', run_all)
+        self.assertIn('notify("Scan stopped: place changed; remaining probes skipped and results not saved")', run_all)
         self.assertIn("local finishOk, finishErr = pcall(function()", run_all)
         self.assertIn('reportFailure("scan display failed", finishErr)', run_all)
         probe_btn = section("probeBtn.MouseButton1Click:Connect(function()", "liveBtn.MouseButton1Click:Connect(function()")
@@ -328,7 +339,9 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertIn("appendUnique(ex.sessions, savedStringList(e.sessions, MAX_SESSIONS, MAX_SESSION_ID), MAX_SESSIONS)", merge)
         self.assertIn("appendUnique(ex.accounts, savedStringList(e.accounts, MAX_SESSIONS, MAX_ACCOUNT_TEXT), MAX_SESSIONS)", merge)
         self.assertIn('SEV[e.rawLevel] and e.rawLevel or (SEV[e.level] and e.level or "info")', merge)
-        self.assertIn("while #Outcomes.entries > Outcomes.MAX do", merge)
+        self.assertIn("local excess = #Outcomes.entries - Outcomes.MAX", merge)
+        self.assertIn("for _ = 1, excess do", merge)
+        self.assertIn("if #Outcomes.entries <= Outcomes.MAX then break end", merge)
         self.assertIn("local startIndex = math.max(1, #list - (MAX_FINDINGS_PER_CATEGORY - 1))", merge)
         self.assertIn("#findings[cat] < MAX_FINDINGS_PER_CATEGORY", merge)
         self.assertIn("savedStringList(outcome.consequences, MAX_OUTCOME_CONSEQUENCES, MAX_OUTCOME_TEXT)", merge)
@@ -1201,6 +1214,200 @@ class ReviewRegressionTests(unittest.TestCase):
         readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
         self.assertIn("up to 200 client-visible changes seen within 4 seconds", readme)
         self.assertIn("It shows up to 60 rows and adds a row for any remainder.", readme)
+
+    def test_scan_probes_are_strictly_read_only(self) -> None:
+        scan = section("-- 12. Local scan probes (read-only)", "-- 13. GUI")
+        forbidden = (
+            ":FireServer(", ":InvokeServer(", ":FireAllClients(", ":InvokeClient(",
+            "SetAttribute(", ":SetAttribute(", "SetCore(", "SetCoreGuiEnabled(",
+            ":Destroy(", "ClearAllChildren(", "Instance.new(", ".Parent =",
+            ".WalkSpeed =", ".JumpPower =", ".HipHeight =", "MoveTo(", "PivotTo(",
+            "ApplyImpulse(", "SetPrimaryPartCFrame(", "BreakJoints(", ":Kick(",
+            "TeleportService", "writefile(", "appendfile(", ":GetAsync(", ":PostAsync(",
+            ":RequestAsync(", "http_request", "syn.request",
+        )
+        for bad in forbidden:
+            self.assertNotIn(bad, scan, bad)
+        hooks = section("local function probe_hooks()", "local function probe_remotes()")
+        self.assertNotIn("Instance.new", hooks)
+        self.assertIn('game:GetService("Workspace")', hooks)
+        self.assertIn("char:FindFirstChildOfClass(\"Humanoid\")", hooks)
+        for read_call in (
+            "ReplicatedStorage:GetDescendants()", "CollectionService:GetAllTags()",
+            "inst:GetAttributes()", "pcall(getconnections, t.signal)",
+            "pcall(getscriptclosure, d)", "debug.getinfo",
+        ):
+            self.assertIn(read_call, scan)
+        for network in (":GetAsync(", ":PostAsync(", ":RequestAsync(", "http_request(", "syn.request("):
+            self.assertNotIn(network, SOURCE)
+
+    def test_scan_loops_and_waits_are_bounded_with_clear_stops(self) -> None:
+        for decl in (
+            "local MAX_SCAN_INSTANCES = 5000", "local MAX_SCAN_SECONDS = 2",
+            "local MAX_GLOBAL_KEYS = 2000", "local MAX_CALL_ARGS = 16",
+        ):
+            self.assertEqual(SOURCE.count(decl), 1, decl)
+        self.assertNotIn("while AutoProbe.running", SOURCE)
+        self.assertNotIn("while #Outcomes.entries", SOURCE)
+        scan = section("-- 12. Local scan probes (read-only)", "-- 13. GUI")
+        self.assertIn('if shutdownRequested then return "shutdown" end', scan)
+        self.assertIn('if ok and now ~= scanPlaceId then return "place" end', scan)
+        self.assertIn("count >= MAX_SCAN_INSTANCES or (os.clock() - startedAt) >= MAX_SCAN_SECONDS", scan)
+        hooks = section("local function probe_hooks()", "local function probe_remotes()")
+        self.assertIn("scanStopReason()", hooks)
+        self.assertIn("while i <= 40 do", hooks)
+        remotes = section("local function probe_remotes()", "local function probe_scripts()")
+        scripts = section("local function probe_scripts()", "local function probe_character()")
+        character = section("local function probe_character()", "local function probe_attributes()")
+        attributes = section("local function probe_attributes()", "local function probe_tags()")
+        tags = section("local function probe_tags()", "local function probe_connections()")
+        for name, block in (
+            ("remotes", remotes), ("scripts", scripts), ("character", character),
+            ("attributes", attributes), ("tags", tags),
+        ):
+            self.assertIn("scanStopReason()", block, name)
+            self.assertIn("scanBudgetSpent(startedAt, checked)", block, name)
+        self.assertIn("while cur and cur ~= game and g < 40 do", scan)
+        shutdown = section("local function handleObserverShutdown(reason)", "runBtn.MouseButton1Click:Connect(runAll)")
+        self.assertIn("shutdownRequested = true\n    AutoProbe.cancelRequested = true", shutdown)
+        run_all = section("local function runAll()", "local function startLive()")
+        self.assertIn("local placeOk, scanPlace = pcall(function() return game.PlaceId end)", run_all)
+        self.assertIn("scanPlaceId = placeOk and scanPlace or nil", run_all)
+        self.assertIn("stopReason = scanStopReason()", run_all)
+        self.assertIn('if stopReason == "place" then', run_all)
+        self.assertIn('notify("Scan stopped: place changed; remaining probes skipped and results not saved")', run_all)
+        live = section("local function startLive()", "stopLive = function()")
+        self.assertIn("screenGui.Parent ~= nil", live)
+        idle = section("local function waitForIdle(timeoutSeconds)", "local probes = {")
+        self.assertIn("attempts < maxAttempts and os.clock() < deadline", idle)
+        self.assertIn("task.wait(0.05)", idle)
+        probe = section("local function probeOne(name, setup, teardown, waitSec)", "local function runPropertyProbe(")
+        self.assertIn("attempts < maxAttempts", probe)
+        outcomes = section("function Outcomes.startMonitor(remoteName)", "-- 9. Behavioral profiler")
+        self.assertIn("local maxAttempts = math.ceil(Outcomes.monitorSeconds / 0.2) + 1", outcomes)
+        self.assertIn("attempts < maxAttempts", outcomes)
+        compat = section("local function runCompat()", "-- 4. sUNC shape check")
+        self.assertIn("if checked >= MAX_SCAN_INSTANCES then", compat)
+        self.assertIn("local waitOk, waitErr = pcall(task.wait)", compat)
+        self.assertIn("local ok, list = pcall(getconnections, RunService.Heartbeat)", compat)
+        self.assertIn("local disconnectOk, disconnectErr = pcall(function() conn:Disconnect() end)", compat)
+        self.assertLess(compat.index("local disconnectOk"), compat.index('if not disconnectOk then return false'))
+        close = section("closeBtn.MouseButton1Click:Connect", "-- 16. Kickoff")
+        self.assertIn("if not waitForIdle(10) then", close)
+        self.assertIn("Close timed out while work was still stopping; click Close again", close)
+        kickoff = section("-- 16. Kickoff", "")
+        self.assertIn("if not waitForIdle(10) then", kickoff)
+        self.assertIn("Startup failed; cleanup timed out while work was still stopping", kickoff)
+
+    def test_findings_report_observed_evidence_not_unqualified_facts(self) -> None:
+        self.assertNotIn("Lua function (hooked)", SOURCE)
+        self.assertNotIn("correlates with", SOURCE)
+        self.assertNotIn("none suspicious", SOURCE)
+        self.assertNotIn('"... and %d more"', SOURCE)
+        hooks = section("local function probe_hooks()", "local function probe_remotes()")
+        self.assertIn("non-C Lua function (heuristic; cause not established)", hooks)
+        self.assertIn('source=" .. tostring(src)', hooks)
+        self.assertIn('upvalues=" .. table.concat(names, ",")', hooks)
+        self.assertIn('"owner not established"', hooks)
+        self.assertIn('"likely AC (upvalue \'"', hooks)
+        self.assertIn('"likely executor (upvalue \'"', hooks)
+        remotes = section("local function probe_remotes()", "local function probe_scripts()")
+        self.assertIn("%d more remote name matches not shown (total %d matches across %d remotes)", remotes)
+        scripts = section("local function probe_scripts()", "local function probe_character()")
+        self.assertIn("source matched '%s' at %s", scripts)
+        self.assertIn("%d BaseScripts checked across %d descendant(s), %d name matches, %d source matches", scripts)
+        character = section("local function probe_character()", "local function probe_attributes()")
+        self.assertIn("Unexpected character part '%s' [%s] at %s", character)
+        self.assertIn("Transparency=%s CanCollide=%s", character)
+        self.assertIn("WalkSpeed observed %s (> 32)", character)
+        attributes = section("local function probe_attributes()", "local function probe_tags()")
+        self.assertIn("%s.%s (kw: %s)", attributes)
+        tags = section("local function probe_tags()", "local function probe_connections()")
+        self.assertIn("%d tags checked, no keyword matches", tags)
+        connections = section("local function probe_connections()", "local function probe_behavioral()")
+        self.assertIn("%s: %d connection(s) observed", connections)
+        self.assertIn("Connection check skipped for %s: %s", connections)
+        behavioral = section("local function probe_behavioral()", "-- 13. GUI")
+        self.assertIn("Behavioral: '%s' calls co-occurred with %s changes in %d/%d snapshots (observation only; cause not established)", behavioral)
+        arch = section("local function classifyArch()", "-- 11. Recommendation engine")
+        self.assertIn("metatable function finding(s) (heuristic; cause not established)", arch)
+        self.assertIn("behavioral co-occurrence observation(s) (not cause)", arch)
+        self.assertNotIn("Lua hook(s)", arch)
+        recs = section("local function generateRecommendations()", "-- 12. Local scan probes (read-only)")
+        self.assertIn("matched hook-check and source evidence", recs)
+        self.assertIn("co-occurred with %s changes", recs)
+
+    def test_scan_errors_are_isolated_and_report_what_was_skipped(self) -> None:
+        hooks = section("local function probe_hooks()", "local function probe_remotes()")
+        self.assertIn("local keyOk, fn = pcall(rawget, mt, key)", hooks)
+        self.assertIn("Hook check skipped %d target/key read(s); first error: %s", hooks)
+        self.assertIn("Hook check read %d target key(s), observed %d non-C function(s), skipped %d read(s)", hooks)
+        remotes = section("local function probe_remotes()", "local function probe_scripts()")
+        self.assertIn("local itemOk, itemErr = pcall(function()", remotes)
+        self.assertIn("all ReplicatedStorage descendants skipped: ", remotes)
+        self.assertIn("Skipped %d ReplicatedStorage descendant(s) after read errors; first error: %s", remotes)
+        scripts = section("local function probe_scripts()", "local function probe_character()")
+        self.assertIn("local itemOk, itemErr = pcall(function()", scripts)
+        self.assertIn("local okC, fn = pcall(getscriptclosure, d)", scripts)
+        self.assertIn("local okD, sourceText = pcall(decompile, fn)", scripts)
+        self.assertIn("Skipped %d script scan item(s) after read errors; first error: %s", scripts)
+        self.assertIn("Skipped source read for %d LocalScript(s); first error: %s", scripts)
+        self.assertIn("remaining roots/descendants skipped", scripts)
+        character = section("local function probe_character()", "local function probe_attributes()")
+        self.assertIn("local childrenOk, children = pcall(function() return char:GetChildren() end)", character)
+        self.assertIn("Character child scan failed; all character children skipped: ", character)
+        self.assertIn("local itemOk, info = pcall(function()", character)
+        self.assertIn("Character scan skipped %d child/read item(s); first error: %s", character)
+        self.assertIn("local readOk, ws, jp, hh = pcall(function() return hum.WalkSpeed, hum.JumpPower, hum.HipHeight end)", character)
+        self.assertIn("Humanoid property read failed; WalkSpeed/JumpPower/HipHeight checks skipped: ", character)
+        attributes = section("local function probe_attributes()", "local function probe_tags()")
+        self.assertIn("local ok, attrs = pcall(function() return inst:GetAttributes() end)", attributes)
+        self.assertIn("Attribute scan skipped %d container/item read(s); first error: %s", attributes)
+        self.assertIn("local playerOk, playerErr = pcall(scan, player, \"Player\")", attributes)
+        self.assertIn("local scanOk, scanErr = pcall(scan, char, \"Character\")", attributes)
+        tags = section("local function probe_tags()", "local function probe_connections()")
+        self.assertIn("local tagOk, tag = pcall(function() return all[i] end)", tags)
+        self.assertIn("Tag scan skipped %d item read(s); first error: %s", tags)
+        connections = section("local function probe_connections()", "local function probe_behavioral()")
+        self.assertIn("local ok, conns = pcall(getconnections, t.signal)", connections)
+        self.assertIn("Connection check skipped for %s: %s", connections)
+        run_all = section("local function runAll()", "local function startLive()")
+        self.assertIn("remaining checks in this probe skipped", run_all)
+        self.assertIn("remaining probes skipped", run_all)
+        self.assertIn("remaining descendants skipped", remotes)
+        self.assertIn("remaining children skipped", character)
+        self.assertIn("remaining attributes skipped", attributes)
+        self.assertIn("remaining tags skipped", tags)
+        self.assertIn("remaining targets/keys skipped", hooks)
+
+    def test_luau_executor_syntax_rules(self) -> None:
+        self.assertNotIn("debug.info", SOURCE)
+        typeof_uses = re.findall(r"typeof\([^)]*\)", SOURCE)
+        self.assertEqual(sorted(typeof_uses), ["typeof(hui)", "typeof(v)"])
+        self.assertIn('elseif typeof(v) == "Instance" then', SOURCE)
+        self.assertIn('if typeof(hui) == "Instance" then', SOURCE)
+        is_c = section("local function isC(fn)", "local function runStealth()")
+        self.assertIn('if type(fn) ~= "function" then return false end', is_c)
+        stealth = section("local function runStealth()", "-- 7. Findings")
+        self.assertIn('if type(fn) == "function" then', stealth)
+        self.assertIn('if type(fn) == "function" and not isC(fn) and debug and debug.getupvalue then', stealth)
+        hooks = section("local function probe_hooks()", "local function probe_remotes()")
+        self.assertIn('if type(fn) == "function" and not isC(fn) then', hooks)
+        shape = section("local function argShape(args)", "local function recordCall(")
+        self.assertIn("local t = type(v)", shape)
+        for name in ("wait", "spawn", "delay", "tick", "elapsedTime", "time"):
+            self.assertIsNone(re.search(r"(?<![.:\w])" + name + r"\s*\(", SOURCE), name)
+        local_names = set(re.findall(r"\blocal\s+function\s+([A-Za-z_]\w*)", SOURCE))
+        for match in re.finditer(r"\blocal\s+(?!function\b)([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)", SOURCE):
+            for name in match.group(1).split(","):
+                local_names.add(name.strip())
+        forbidden_locals = {
+            "game", "workspace", "script", "Instance", "Enum", "Color3", "UDim2", "UDim",
+            "Vector2", "Vector3", "CFrame", "TweenInfo", "Ray", "Rect", "Region3", "NumberRange",
+            "task", "debug", "os", "math", "string", "table", "utf8", "coroutine", "bit32",
+            "warn", "typeof",
+        }
+        self.assertEqual(sorted(local_names & forbidden_locals), [])
 
     def test_repository_files_gitignore_and_todo_order(self) -> None:
         root = Path(__file__).resolve().parents[1]
