@@ -55,6 +55,7 @@ local MAX_SCAN_INSTANCES = 5000
 local MAX_SCAN_SECONDS = 2
 local MAX_GLOBAL_KEYS = 2000
 local MAX_CALL_ARGS = 16
+local compatTempLeftover = nil
 local function safe(fn, ...)
     local ok, result = pcall(fn, ...)
     if ok then return result end
@@ -221,9 +222,20 @@ local function runCompat()
         {"file I/O", "file", 4, function()
             if type(readfile) ~= "function" or type(writefile) ~= "function" then return false, "missing read/write" end
             if type(isfile) ~= "function" then return false, "isfile unavailable; safe file test skipped" end
+            local prefix = ""
+            if type(isfolder) == "function" and type(makefolder) == "function" then
+                local folderOk, exists = pcall(isfolder, "ACProbeV7")
+                local ready = folderOk and exists == true
+                if not ready then
+                    local made = pcall(makefolder, "ACProbeV7")
+                    local checked, existsAfter = pcall(isfolder, "ACProbeV7")
+                    ready = made and checked and existsAfter == true
+                end
+                if ready then prefix = "ACProbeV7/" end
+            end
             local p
             for attempt = 1, 5 do
-                local candidate = string.format("ACProbe_v%d_compat_%d_%d_%d.tmp",
+                local candidate = prefix .. string.format("ACProbe_v%d_compat_%d_%d_%d.tmp",
                     SCHEMA, os.time(), math.random(1, 1000000000), attempt)
                 local exists = safe(isfile, candidate)
                 if exists == false then p = candidate; break end
@@ -233,6 +245,7 @@ local function runCompat()
             local writeOk = pcall(writefile, p, c)
             if not writeOk then
                 if type(delfile) == "function" and safe(isfile, p) == true then pcall(delfile, p) end
+                if safe(isfile, p) == true then compatTempLeftover = p end
                 return false, "write threw"
             end
             local rb = safe(readfile, p)
@@ -241,6 +254,7 @@ local function runCompat()
                 pcall(delfile, p)
                 cleaned = safe(isfile, p) == false
             end
+            if not cleaned and safe(isfile, p) == true then compatTempLeftover = p end
             if rb ~= c then return false, "mismatch" end
             return true, cleaned and "roundtrip ok; temporary file removed"
                 or "roundtrip ok; unique temporary file remains"
@@ -316,6 +330,7 @@ end
 -- ============================================================
 local sUNC = {present={}, missing={}, count=0, total=0}
 local function runSUNC()
+    -- Presence-only list: these names are checked with type(); the script never calls them here.
     local names = {
         "getgenv","getrenv","getreg","getrawmetatable","setreadonly","isreadonly",
         "hookfunction","hookmetamethod","getnamecallmethod","newcclosure","checkcaller",
@@ -1822,6 +1837,7 @@ local function probe_scripts()
                         if features.decompile and budget > 0 and d:IsA("LocalScript") then
                             budget = budget - 1
                             local fnSrc
+                            -- getscriptclosure only supplies a closure for read-only decompile; the closure is never called.
                             if type(getscriptclosure) == "function" then
                                 local okC, fn = pcall(getscriptclosure, d)
                                 if okC and type(fn) == "function" then
@@ -3254,7 +3270,7 @@ wipeBtn.MouseButton1Click:Connect(function()
         wipeArmedUntil = os.clock() + 3
         wipeArmToken = wipeArmToken + 1
         local token = wipeArmToken
-        local armedText = "  Anticheat Probe v7 — Wipe armed: click Confirm wipe within 3 s to stop Live, clear in-memory data and pending outcome monitors, and try to delete the saved file for this place."
+        local armedText = "  Anticheat Probe v7 — Wipe armed: click Confirm wipe within 3 s to stop Live, clear in-memory data and pending outcome monitors, and try to delete the saved snapshot and any leftover temporary file for this place."
         wipeBtn.Text = "Confirm wipe"
         titleLabel.Text = armedText
         task.delay(3, function()
@@ -3280,6 +3296,26 @@ wipeBtn.MouseButton1Click:Connect(function()
     Outcomes.generation = Outcomes.generation + 1
     Outcomes.active = {}
     local fileDeleted, deleteErr = persistDelete()
+    local compatDeleted, compatErr = true, nil
+    if compatTempLeftover then
+        if type(delfile) ~= "function" or type(isfile) ~= "function" then
+            compatDeleted = false
+            compatErr = "file deletion unavailable"
+        else
+            local okDel, delErr = pcall(delfile, compatTempLeftover)
+            local okCheck, stillExists = pcall(isfile, compatTempLeftover)
+            if okCheck and stillExists == false then
+                compatTempLeftover = nil
+            else
+                local reason = "file still exists"
+                if not okDel then reason = tostring(delErr)
+                elseif not okCheck then reason = "could not check file"
+                elseif stillExists ~= false then reason = "file still exists" end
+                compatDeleted = false
+                compatErr = reason
+            end
+        end
+    end
     for _, c in ipairs(CATEGORIES) do
         for i = #findings[c], 1, -1 do findings[c][i] = nil end
     end
@@ -3294,10 +3330,12 @@ wipeBtn.MouseButton1Click:Connect(function()
     Profiler.suspiciousNames = {}; Profiler.suspiciousVersion = -1
     Profiler.errors, Profiler.renderErrors = 0, 0
     Outcomes.entries = {}; Outcomes.active = {}; AutoProbe.results = {}
+    local fullyWiped = fileDeleted and compatDeleted
     renderAll()
-    wipeBtn.Text = fileDeleted and "Wiped" or "Memory only"
+    wipeBtn.Text = fullyWiped and "Wiped" or "Memory only"
     local issues = {}
     if not fileDeleted then issues[#issues+1] = "saved file not deleted: " .. tostring(deleteErr or "unknown reason") end
+    if not compatDeleted then issues[#issues+1] = "compatibility temporary file not deleted: " .. tostring(compatErr or "unknown reason") .. " (" .. tostring(compatTempLeftover) .. ")" end
     if not hookDetached then issues[#issues+1] = "observer could not be detached; reload the client" end
     if #issues > 0 then
         titleLabel.Text = "In-memory data cleared; " .. table.concat(issues, "; ") .. "."

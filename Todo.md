@@ -10,6 +10,14 @@
 
 ## Completed
 
+### Tenth-round fixes (no-network, no-execution, file writes, clipboard audit)
+
+- [x] Audited every network and loader name: no request, `http_request`, `syn.request`, `loadstring`, `require`, `import`, `getasset`, `firesignal`, `queue_on_teleport`, or `queueonteleport` call exists; `request`, `http_request`, `loadstring`, `getcustomasset`, `getscriptbytecode`, `getreg`, `getgc`, `getloadedmodules`, and `firesignal` appear only as sUNC presence-list names checked with `type()`. `HttpService` is used only for local `JSONEncode`/`JSONDecode`, with no HTTP request method.
+- [x] Confirmed saved snapshot text and decompiled source are never executed: saved files only pass through `JSONDecode` and field validation; `decompile` output is only length-checked or keyword-matched; `getscriptclosure` only returns a closure for `decompile` and that closure is never called.
+- [x] Moved the compatibility temporary file into `ACProbeV7/` when folder APIs are available (documented flat fallback), tracked any leftover temp path, and made Wipe delete it and report failures alongside the saved snapshot; documented every write path, file name, size, and Wipe cleanup.
+- [x] Confirmed clipboard calls only happen in the explicit JSON button handler with the JSON report; compatibility only checks function presence and no startup, scan, Live, Probe, or Wipe action copies to the clipboard.
+- [x] Added round-10 source-contract tests for banned calls and loaders, JSON-only `HttpService` use, read-only script closure/decompile use, write paths/Wipe cleanup, and explicit JSON-only clipboard use; updated README network, execution, file, and clipboard notes.
+
 ### Ninth-round fixes (read-only scan safety, bounds, reporting, Luau syntax)
 
 - [x] Keep scan probes read-only: remove temporary `Instance.new` objects from `probe_hooks`, inspect existing `game`, `Workspace`, `Player`, and current `Humanoid` objects only, and keep remotes/attributes/connections/scripts as read-only lookups.

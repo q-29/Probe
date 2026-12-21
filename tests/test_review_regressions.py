@@ -8,6 +8,11 @@ import fnmatch
 import re
 import unittest
 
+try:
+    from test_source_helpers import strip_lua
+except ImportError:
+    from tests.test_source_helpers import strip_lua
+
 
 SOURCE = (Path(__file__).resolve().parents[1] / "main.lua").read_text(encoding="utf-8")
 
@@ -115,7 +120,7 @@ class ReviewRegressionTests(unittest.TestCase):
         wipe = section("wipeBtn.MouseButton1Click:Connect", "local closePending")
         self.assertIn("Outcomes.generation = Outcomes.generation + 1", wipe)
         self.assertIn("currentSession.findingsByKey = {}", wipe)
-        self.assertIn('fileDeleted and "Wiped" or "Memory only"', wipe)
+        self.assertIn('fullyWiped and "Wiped" or "Memory only"', wipe)
 
     def test_saved_data_is_schema_checked_and_outcomes_are_restored(self) -> None:
         persist = section("local function persistLoad()", "local function persistDelete()")
@@ -279,7 +284,7 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertIn("Profiler.installed or Profiler.detachFailed", wipe)
         self.assertIn("Outcomes.generation = Outcomes.generation + 1", wipe)
         self.assertIn("currentSession.findingsByKey = {}", wipe)
-        self.assertIn('fileDeleted and "Wiped" or "Memory only"', wipe)
+        self.assertIn('fullyWiped and "Wiped" or "Memory only"', wipe)
         delete = section("local function persistDelete()", "local function isFiniteNumber")
         self.assertIn('if not features.file_io then return false, "file I/O unavailable" end', delete)
 
@@ -1166,7 +1171,7 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertNotIn('"Confirm?"', probe_btn)
         wipe = section("local wipeArmedUntil, wipeArmToken = 0, 0", "local closePending")
         self.assertIn('wipeBtn.Text = "Confirm wipe"', wipe)
-        self.assertIn("click Confirm wipe within 3 s to stop Live, clear in-memory data and pending outcome monitors, and try to delete the saved file for this place", wipe)
+        self.assertIn("click Confirm wipe within 3 s to stop Live, clear in-memory data and pending outcome monitors, and try to delete the saved snapshot and any leftover temporary file for this place", wipe)
         self.assertIn('if titleLabel.Text == armedText then titleLabel.Text = "  Anticheat Probe v7" end', wipe)
         self.assertIn('wipeBtn.Text = "Wiping..."', wipe)
         self.assertIn('titleLabel.Text = "  Anticheat Probe v7 — in-memory data cleared; no saved snapshot remains"', wipe)
@@ -1177,7 +1182,7 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertIn("**Confirm probe**", controls)
         self.assertIn("**Confirm wipe**", controls)
         self.assertIn("raises local WalkSpeed by 20%, JumpPower by 50%, and HipHeight by 3, one at a time for 2 seconds each (about 7 seconds total)", controls)
-        self.assertIn("stops Live, tries to detach the observer, clears in-memory data and pending outcome monitors, and tries to delete the saved file for this place", controls)
+        self.assertIn("stops Live, tries to detach the observer, clears in-memory data and pending outcome monitors, and tries to delete the saved snapshot and any leftover temporary file for this place", controls)
         self.assertNotIn("Confirm?", readme)
         self.assertNotIn("Sure?", readme)
         recs = section("local function renderRecommendations()", "local function renderOverview()")
@@ -1408,6 +1413,165 @@ class ReviewRegressionTests(unittest.TestCase):
             "warn", "typeof",
         }
         self.assertEqual(sorted(local_names & forbidden_locals), [])
+
+    def test_no_network_or_banned_execution_calls_in_code(self) -> None:
+        code = strip_lua(SOURCE)
+        banned = (
+            r"(?<![.:\w])request\s*\(",
+            r"(?<![.:\w])http_request\s*\(",
+            r"\bsyn\s*\.\s*request\b",
+            r"\bloadstring\s*\(",
+            r"(?<![.:\w])load\s*\(",
+            r"(?<![.:\w])loadfile\s*\(",
+            r"(?<![.:\w])dofile\s*\(",
+            r"(?<![.:\w])require\s*\(",
+            r"(?<![.:\w])import\s*\(",
+            r"(?<![.:\w])getcustomasset\s*\(",
+            r"(?<![.:\w])getasset\s*\(",
+            r"(?<![.:\w])firesignal\s*\(",
+            r"(?<![.:\w])queue_on_teleport\s*\(",
+            r"(?<![.:\w])queueonteleport\s*\(",
+            r"(?<![.:\w])getscriptbytecode\s*\(",
+            r"(?<![.:\w])getreg\s*\(",
+            r"(?<![.:\w])getgc\s*\(",
+            r"(?<![.:\w])getloadedmodules\s*\(",
+            r"\bsyn\s*\.\s*protect_gui\s*\(",
+            r"(?<![.:\w])HttpGet\s*\(",
+            r"(?<![.:\w])HttpPost\s*\(",
+            r"\bsocket\s*[:.]",
+            r"\bos\s*\.\s*execute\s*\(",
+            r"\bio\s*\.\s*(open|popen|lines|write)\s*\(",
+            r"\brequest\s*=\s*function",
+        )
+        for pattern in banned:
+            self.assertIsNone(re.search(pattern, code), pattern)
+        http_refs = re.findall(r"HttpService\s*[:.]\s*([A-Za-z_]\w*)", code)
+        self.assertEqual(sorted(set(http_refs)), ["JSONDecode", "JSONEncode"])
+        for name in (
+            "request", "http_request", "loadstring", "require", "import", "getcustomasset",
+            "getasset", "firesignal", "queue_on_teleport", "queueonteleport",
+            "getscriptbytecode", "getreg", "getgc", "getloadedmodules",
+        ):
+            self.assertIsNone(re.search(r"\b" + re.escape(name) + r"\b", code), name)
+        sunc = section("local function runSUNC()", "-- 5. Candidate fingerprints")
+        for name in ("request", "http_request", "loadstring", "getcustomasset", "firesignal",
+                     "getscriptbytecode", "getreg", "getgc", "getloadedmodules"):
+            self.assertIn('"' + name + '"', sunc)
+        self.assertNotIn("getasset", sunc)
+        self.assertNotIn("queue_on_teleport", SOURCE)
+        self.assertNotIn("queueonteleport", SOURCE)
+        self.assertNotIn("HttpService:RequestAsync", SOURCE)
+        self.assertNotIn("HttpService:GetAsync", SOURCE)
+        self.assertNotIn("HttpService:PostAsync", SOURCE)
+
+    def test_saved_and_decompiled_text_is_never_executed(self) -> None:
+        code = strip_lua(SOURCE)
+        for pattern in (
+            r"\bloadstring\s*\(", r"(?<![.:\w])load\s*\(", r"(?<![.:\w])loadfile\s*\(",
+            r"(?<![.:\w])dofile\s*\(", r"(?<![.:\w])require\s*\(",
+            r"(?<![.:\w])setfenv\s*\(",
+        ):
+            self.assertIsNone(re.search(pattern, code), pattern)
+        persist = section("local function persistLoad()", "local function persistDelete()")
+        self.assertIn("local okDecode, data = pcall(function() return HttpService:JSONDecode(content) end)", persist)
+        self.assertIn("if not okDecode or type(data) ~= \"table\" then return nil, \"saved file is not valid JSON\" end", persist)
+        persist_code = strip_lua(persist)
+        for pattern in (r"loadstring", r"\bload\b", r"loadfile", r"dofile", r"require", r"getfenv", r"setfenv"):
+            self.assertIsNone(re.search(pattern, persist_code), pattern)
+        scripts = section("local function probe_scripts()", "local function probe_character()")
+        self.assertEqual(scripts.count("pcall(getscriptclosure, d)"), 1)
+        self.assertEqual(scripts.count("local okD, sourceText = pcall(decompile, fn)"), 1)
+        self.assertIn("local kw2 = anyMatch(fnSrc, SIG.source)", scripts)
+        self.assertNotIn("fn(", scripts)
+        self.assertNotIn("fnSrc(", scripts)
+        self.assertNotIn("sourceText(", scripts)
+        compat = section("local function runCompat()", "local sUNC = {")
+        self.assertIn("local ok, src = pcall(decompile, d)", compat)
+        self.assertIn('return true, "ok (" .. #src .. " chars"', compat)
+        self.assertNotIn("src(", compat)
+        hooks = section("local function probe_hooks()", "local function probe_remotes()")
+        self.assertIn("local dsrc = safe(decompile, fn)", hooks)
+        self.assertIn("local kw = anyMatch(dsrc, SIG.source)", hooks)
+        self.assertNotIn("dsrc(", hooks)
+
+    def test_executor_apis_are_read_only_or_presence_only(self) -> None:
+        code = strip_lua(SOURCE)
+        for name in ("getscriptbytecode", "getreg", "getgc", "getloadedmodules"):
+            self.assertIsNone(re.search(r"\b" + name + r"\b", code), name)
+        self.assertEqual(len(re.findall(r"\bgetscriptclosure\b", code)), 2)
+        self.assertIn("type(getscriptclosure) ==", code)
+        self.assertIn("pcall(getscriptclosure, d)", code)
+        scripts = section("local function probe_scripts()", "local function probe_character()")
+        self.assertNotIn("getscriptclosure(", scripts)
+        self.assertNotIn("fn(", scripts)
+        compat = section("local function runCompat()", "local sUNC = {")
+        self.assertIn("local conn = RunService.Heartbeat:Connect(function() end)", compat)
+        self.assertIn("local disconnectOk, disconnectErr = pcall(function() conn:Disconnect() end)", compat)
+        conns = section("local function probe_connections()", "local function probe_behavioral()")
+        self.assertIn("local ok, conns = pcall(getconnections, t.signal)", conns)
+        self.assertNotIn("Disconnect", conns)
+
+    def test_file_writes_stay_in_documented_folder_and_wipe_cleans_them(self) -> None:
+        compat = section("local function runCompat()", "local sUNC = {")
+        self.assertIn('pcall(isfolder, "ACProbeV7")', compat)
+        self.assertIn('pcall(makefolder, "ACProbeV7")', compat)
+        self.assertIn('if ready then prefix = "ACProbeV7/" end', compat)
+        self.assertIn('local candidate = prefix .. string.format("ACProbe_v%d_compat_', compat)
+        self.assertIn("if not cleaned and safe(isfile, p) == true then compatTempLeftover = p end", compat)
+        storage = section("local STORAGE_FOLDER", "local function buildSnapshot()")
+        self.assertIn('local STORAGE_FOLDER = "ACProbeV7"', storage)
+        self.assertIn('STORAGE_FOLDER .. "/" .. tostring(game.PlaceId) .. ".json"', storage)
+        self.assertIn('"ACProbe_" .. tostring(game.PlaceId) .. ".json"', storage)
+        save = section("local function saveNow()", "local function persistLoad()")
+        self.assertIn("pcall(writefile, getStoragePath(), enc)", save)
+        self.assertIn("if #enc > MAX_SNAPSHOT_BYTES then", save)
+        delete = section("local function persistDelete()", "local function isFiniteNumber")
+        self.assertIn("pcall(delfile, path)", delete)
+        self.assertIn('if not checked or stillExists then return false, "saved file still exists" end', delete)
+        wipe = section("local wipeArmedUntil, wipeArmToken = 0, 0", "local closePending")
+        self.assertIn("local compatDeleted, compatErr = true, nil", wipe)
+        self.assertIn("if compatTempLeftover then", wipe)
+        self.assertIn("pcall(delfile, compatTempLeftover)", wipe)
+        self.assertIn("pcall(isfile, compatTempLeftover)", wipe)
+        self.assertIn("compatTempLeftover = nil", wipe)
+        self.assertIn("local fullyWiped = fileDeleted and compatDeleted", wipe)
+        self.assertIn('issues[#issues+1] = "compatibility temporary file not deleted: "', wipe)
+        self.assertIn('fullyWiped and "Wiped" or "Memory only"', wipe)
+        self.assertIn("delete the saved snapshot and any leftover temporary file for this place", wipe)
+        self.assertEqual(SOURCE.count("pcall(writefile,"), 2)
+        self.assertEqual(SOURCE.count("pcall(delfile,"), 4)
+        self.assertIsNone(re.search(r"\bappendfile\s*\(", strip_lua(SOURCE)))
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+        for phrase in (
+            "ACProbeV7/<placeId>.json", "ACProbeV7/ACProbe_v8_compat_",
+            "ACProbe_<placeId>.json", "2,097,152 bytes", "No other files are written",
+            "Wipe deletes this file", "Wipe tries to delete it", "does not delete the empty folder",
+        ):
+            self.assertIn(phrase, readme)
+
+    def test_clipboard_write_is_only_explicit_json_export(self) -> None:
+        export = section("exportBtn.MouseButton1Click:Connect(function()", "local wipeArmedUntil")
+        self.assertEqual(export.count("pcall(setclipboard, json)"), 1)
+        self.assertIn("pcall(buildSnapshot)", export)
+        self.assertIn("pcall(HttpService.JSONEncode, HttpService, payload)", export)
+        call_at = SOURCE.index("pcall(setclipboard, json)")
+        self.assertGreaterEqual(call_at, SOURCE.index("exportBtn.MouseButton1Click:Connect(function()"))
+        self.assertLess(call_at, SOURCE.index("local wipeArmedUntil"))
+        code = strip_lua(SOURCE)
+        self.assertEqual(len(re.findall(r"pcall\s*\(\s*setclipboard\s*,", code)), 1)
+        self.assertIsNone(re.search(r"\bsetclipboard\s*\(", code))
+        self.assertIsNone(re.search(r"\btoclipboard\s*\(", code))
+        self.assertIsNone(re.search(r"\bsyn\s*\.\s*write_clipboard\s*\(", code))
+        prim = section("-- 1. Primitives", "-- 2. Executor identity")
+        self.assertIn("type(setclipboard) == \"function\" and setclipboard", prim)
+        self.assertIn("type(toclipboard) == \"function\" and toclipboard", prim)
+        self.assertIn("syn and type(syn.write_clipboard) == \"function\" and syn.write_clipboard", prim)
+        compat = section("local function runCompat()", "local sUNC = {")
+        self.assertIn('{"setclipboard", "io", 1, function() return type(setclipboard) == "function", "available" end}', compat)
+        startup = section("-- 16. Kickoff", "")
+        self.assertNotIn("setclipboard", startup)
+        self.assertNotIn("setclipboard", section("local function saveNow()", "local function persistLoad()"))
+        self.assertNotIn("setclipboard", section("local wipeArmedUntil, wipeArmToken = 0, 0", "local closePending"))
 
     def test_repository_files_gitignore_and_todo_order(self) -> None:
         root = Path(__file__).resolve().parents[1]
