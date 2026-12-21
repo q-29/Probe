@@ -41,6 +41,20 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertIn('type(delfile) == "function"', file_test)
         self.assertNotIn('"ACProbe_v7.tmp"', file_test)
 
+    def test_compat_relock_failure_is_reported(self) -> None:
+        meta = section('{"getrawmetatable+setreadonly",', '{"hookfunction",')
+        self.assertIn("local relocked = pcall(setreadonly, mt, true)", meta)
+        self.assertIn('if not relocked then return false, "relock failed" end', meta)
+        self.assertLess(meta.index("local relocked"), meta.index("metatable control"))
+
+    def test_sunc_uses_guarded_environment_lookup(self) -> None:
+        sunc = section("local function runSUNC()", "-- Candidate fingerprints")
+        self.assertIn('local env = type(getfenv) == "function" and safe(getfenv) or nil', sunc)
+        self.assertIn('if type(env) ~= "table" then env = nil end', sunc)
+        self.assertIn('local globals = type(_G) == "table" and _G or {}', sunc)
+        self.assertIn("local value = env and env[n] or globals[n]", sunc)
+        self.assertNotIn("getfenv and getfenv()[n]", sunc)
+
     def test_live_hook_is_opt_in_and_pause_detaches(self) -> None:
         startup = section("-- Kickoff", "")
         self.assertNotIn("installProfilerHook()", startup)
@@ -72,6 +86,21 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertIn("not shutdownRequested", outcomes)
         self.assertNotIn('push("remotes"', outcomes)
 
+    def test_outcome_monitor_cleans_up_active_entry_and_skips_save_on_error(self) -> None:
+        outcomes = section("function Outcomes.startMonitor", "-- Behavioral profiler")
+        self.assertIn("local loopOk = pcall(function()", outcomes)
+        self.assertIn("if active and active.generation == generation then Outcomes.active[remoteName] = nil end", outcomes)
+        self.assertLess(outcomes.index("Outcomes.active[remoteName] = nil"),
+                        outcomes.index("if loopOk and #consequences > 0"))
+        self.assertIn("if loopOk and #consequences > 0 and not shutdownRequested and generation == Outcomes.generation then", outcomes)
+        self.assertIn("entries = {},  -- array of {remote, at, consequences}", SOURCE)
+
+    def test_snapshot_gui_lookup_does_not_index_a_missing_playergui(self) -> None:
+        snap = section("local function getCharSnapshot()", "function Outcomes.startMonitor")
+        self.assertIn('local pg = player:FindFirstChild("PlayerGui")', snap)
+        self.assertIn("return pg and #pg:GetChildren() or 0", snap)
+        self.assertNotIn("player.PlayerGui:GetChildren()", snap)
+
     def test_wipe_clears_session_state_and_invalidates_pending_outcomes(self) -> None:
         wipe = section("wipeBtn.MouseButton1Click:Connect", "local closePending")
         self.assertIn("Outcomes.generation = Outcomes.generation + 1", wipe)
@@ -97,6 +126,13 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertIn("Baseline[key] = not Baseline[key] or nil", detections)
         self.assertIn("saveNow()", detections)
         self.assertIn('Reputation.Get(key) == "confirmed_benign"', detections)
+
+    def test_detection_reputation_key_uses_entry_key(self) -> None:
+        detections = section("local function renderDetections()", "local function renderProbes()")
+        self.assertIn('local key = it.f.key or (it.cat .. "|" .. it.f.text)', detections)
+        self.assertNotIn('local key = it.cat .. "|" .. it.f.text\n        local rep', detections)
+        push = section("local function push(", "local function mergeLoadedSessions(loaded)")
+        self.assertIn("key=key, level=observedLevel, weight=observedWeight", push)
 
     def test_fingerprint_confidence_matches_documented_thresholds(self) -> None:
         self.assertIn('Fingerprint.confidence = "high"', SOURCE)
@@ -150,8 +186,34 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertIn("not hasNamecallMethod", install)
         self.assertIn("if not relocked then", install)
         self.assertIn("rollbackRelocked", install)
+        self.assertIn("if not assigned then\n        if not relocked then Profiler.detachFailed = true end\n        return\n    end", install)
         self.assertIn("Profiler.installed, Profiler.detachFailed = true, true", install)
         self.assertIn('hasNamecallMethod = type(getnamecallmethod) == "function"', SOURCE)
+
+    def test_profiler_shape_and_caller_cardinality_is_bounded(self) -> None:
+        shape = section("local function argShape(args)", "local function recordCall(")
+        self.assertIn("local count = args.n or #args", shape)
+        self.assertIn("if #ks >= 12 then truncated = true; break end", shape)
+        self.assertIn("tostring(k):sub(1, 32)", shape)
+        self.assertIn('if truncated then ks[#ks+1] = "..." end', shape)
+        self.assertIn('if #shape > 400 then shape = shape:sub(1, 400) .. "..." end', shape)
+        record = section("local function recordCall(", "local function callstackTrace()")
+        self.assertIn("shapeKinds=0", record)
+        self.assertIn("if p.shapeKinds < 64 then", record)
+        self.assertIn('local other = "(other shapes)"', record)
+        self.assertIn('local key = (caller.path .. ":" .. caller.line):sub(1, 300)', record)
+        self.assertIn("if p.callerKinds < 64 then", record)
+        profiler = section("local Profiler = {", "local function getState()")
+        self.assertIn("renderErrors = 0", profiler)
+
+    def test_live_render_errors_are_visible_and_reset_by_wipe(self) -> None:
+        live = section("local function startLive()", "runBtn.MouseButton1Click")
+        self.assertIn("if not pcall(renderAll) then Profiler.renderErrors = Profiler.renderErrors + 1 end", live)
+        render = section("local function renderLive()", "local function renderStealth()")
+        self.assertIn("if Profiler.renderErrors > 0 then", render)
+        self.assertIn('errorText = errorText .. string.format(" · render errors: %d", Profiler.renderErrors)', render)
+        wipe = section("local wipeArmedUntil, wipeArmToken = 0, 0", "local closePending")
+        self.assertIn("Profiler.errors, Profiler.renderErrors = 0, 0", wipe)
 
     def test_probe_restoration_is_verified_and_applied_after_write(self) -> None:
         probe = section("local function runPropertyProbe(", "local function runAutoProbes()")
@@ -160,6 +222,13 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertIn("could not verify restored value", probe)
         self.assertIn("restore did not hold", probe)
         self.assertIn("player.Character ~= char or target.Parent ~= char", probe)
+
+    def test_property_probe_requires_same_active_humanoid(self) -> None:
+        probe = section("local function runPropertyProbe(", "local function runAutoProbes()")
+        self.assertEqual(probe.count('or char:FindFirstChildOfClass("Humanoid") ~= target'), 2)
+        self.assertIn('error("character changed before probe")', probe)
+        self.assertIn('return true, "character changed; old object left untouched"', probe)
+        self.assertLess(probe.index('FindFirstChildOfClass("Humanoid") ~= target'), probe.index("applied = true"))
 
     def test_probe_observation_is_not_scored_and_live_is_detached(self) -> None:
         probe = section("-- AutoProbe (explicitly confirmed", "-- Runner + Live + Buttons")
@@ -184,15 +253,50 @@ class ReviewRegressionTests(unittest.TestCase):
         delete = section("local function persistDelete()", "local function isFiniteNumber")
         self.assertIn('if not features.file_io then return false, "file I/O unavailable" end', delete)
 
+    def test_wipe_reports_all_cleanup_issues(self) -> None:
+        wipe = section("local wipeArmedUntil, wipeArmToken = 0, 0", "local closePending")
+        self.assertIn("local issues = {}", wipe)
+        self.assertIn('if not fileDeleted then issues[#issues+1] = "saved file could not be deleted" end', wipe)
+        self.assertIn('if not hookDetached then issues[#issues+1] = "observer could not be detached; reload the client" end', wipe)
+        self.assertIn('titleLabel.Text = "In-memory data cleared; " .. table.concat(issues, "; ") .. "."', wipe)
+        self.assertNotIn("History cleared; observer is inactive", wipe)
+
+    def test_run_all_and_probe_guards_wait_for_startup(self) -> None:
+        run_all = section("local function runAll()", "local function startLive()")
+        self.assertIn("if running or startupRunning or shutdownRequested then return end", run_all)
+        self.assertIn("local loopOk, loopErr = pcall(function()", run_all)
+        self.assertIn('pcall(push, "runner", "fail", 5, "Scan loop crashed: " .. tostring(loopErr))', run_all)
+        self.assertIn("local finishOk, finishErr = pcall(function()", run_all)
+        self.assertIn("scan display failed", run_all)
+        self.assertIn('pcall(warn, "Anticheat Probe scan display failed: " .. tostring(finishErr))', run_all)
+        probe_btn = section("probeBtn.MouseButton1Click:Connect(function()", "liveBtn.MouseButton1Click:Connect(function()")
+        self.assertIn("if AutoProbe.running or running or startupRunning or shutdownRequested then return end", probe_btn)
+        kickoff = section("-- Kickoff", "")
+        self.assertLess(kickoff.index("    startupRunning = false\n"), kickoff.index("    if startupOk then\n"))
+        self.assertIn("        if not shutdownRequested then task.spawn(runAll) end\n        return\n    end\n", kickoff)
+        self.assertIn("    shutdownRequested = true\n    AutoProbe.cancelRequested = true", kickoff)
+        self.assertIn('    if type(warn) == "function" then pcall(warn, "Anticheat Probe startup failed: " .. tostring(startupErr)) end', kickoff)
+        self.assertLess(kickoff.index("if startupOk then"), kickoff.index("shutdownRequested = true\n    AutoProbe.cancelRequested = true"))
+
+    def test_probe_runner_reports_display_failure(self) -> None:
+        auto = section("local function runAutoProbes()", "-- Runner + Live + Buttons")
+        self.assertIn("local finishOk, finishErr = pcall(function()", auto)
+        self.assertIn("probe display failed", auto)
+        self.assertIn('pcall(warn, "Anticheat Probe probe display failed: " .. tostring(finishErr))', auto)
+        self.assertLess(auto.index("AutoProbe.running = false"), auto.index("local finishOk, finishErr = pcall(function()"))
+        self.assertLess(auto.index("if not stopLive() then"), auto.index("local finishOk, finishErr = pcall(function()"))
+
     def test_schema_7_to_8_merge_rules_and_caps(self) -> None:
         self.assertIn("local SCHEMA = 8", SOURCE)
         self.assertIn("local LEGACY_SCHEMA = 7", SOURCE)
         self.assertIn("local MAX_SESSIONS = 60", SOURCE)
+        self.assertIn("local MAX_REPUTATION = 2000", SOURCE)
+        self.assertIn("local MAX_BASELINE = 2000", SOURCE)
         snapshot = section("local function buildSnapshot()", "local function saveNow()")
         self.assertIn("schema=SCHEMA", snapshot)
         self.assertIn("if #hist > MAX_SESSIONS then", snapshot)
         self.assertIn("outcomes=Outcomes.serialise()", snapshot)
-        merge = section("local function mergeLoaded(loaded)", "-- Client-visible changes observed near name-matched calls")
+        merge = section("local function mergeLoadedSessions(loaded)", "-- Client-visible changes observed near name-matched calls")
         self.assertIn("loaded.schema ~= SCHEMA and loaded.schema ~= LEGACY_SCHEMA", merge)
         self.assertIn("loaded.placeId ~= game.PlaceId", merge)
         self.assertIn("#loaded.sessions - (MAX_SESSIONS - 1) + 1", merge)
@@ -201,6 +305,34 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertIn("appendUnique(ex.accounts, savedStringList(e.accounts, 60, 64), 60)", merge)
         self.assertIn('SEV[e.rawLevel] and e.rawLevel or (SEV[e.level] and e.level or "info")', merge)
         self.assertIn("while #Outcomes.entries > Outcomes.MAX do", merge)
+        sessions = section("local function mergeLoadedSessions(loaded)", "local function mergeLoadedFindings(loaded)")
+        self.assertIn('if type(loaded.sessions) ~= "table" then return sess end', sessions)
+        self.assertIn("#key > 0 and #key <= 4096", sessions)
+        self.assertIn("#value.text > 0 and #value.text <= 2048", sessions)
+        findings = section("local function mergeLoadedFindings(loaded)", "local function mergeLoadedPrefs(loaded)")
+        self.assertIn('if type(loaded.findings) ~= "table" then return merged end', findings)
+        self.assertIn("#e.text > 0 and #e.text <= 2048", findings)
+        self.assertEqual(findings.count("merged = merged + 1"), 2)
+        self.assertIn("return merged", findings)
+        prefs = section("local function mergeLoadedPrefs(loaded)", "local function mergeLoadedOutcomes(loaded)")
+        self.assertIn("if count >= MAX_REPUTATION then break end", prefs)
+        self.assertIn("if count >= MAX_BASELINE then break end", prefs)
+        self.assertIn('#key > 0 and #key <= 4096 and type(value) == "table"', prefs)
+        self.assertIn("#key > 0 and #key <= 4096 and value == true", prefs)
+        outcomes = section("local function mergeLoadedOutcomes(loaded)", "local function mergeLoaded(loaded)")
+        self.assertIn('if type(loaded.outcomes) ~= "table" or not Outcomes then return end', outcomes)
+        self.assertIn("#outcome.remote > 0 and #outcome.remote <= 255", outcomes)
+        orchestrator = section("local function mergeLoaded(loaded)", "-- Client-visible changes observed near name-matched calls")
+        order = (
+            "local sess = mergeLoadedSessions(loaded)",
+            "local merged = mergeLoadedFindings(loaded)",
+            "mergeLoadedPrefs(loaded)",
+            "applyFindingState(entry, entry.key)",
+            "mergeLoadedOutcomes(loaded)",
+            "return merged, sess",
+        )
+        positions = [orchestrator.index(token) for token in order]
+        self.assertEqual(positions, sorted(positions))
 
     def test_storage_path_and_gui_parent_fallback(self) -> None:
         storage = section("local STORAGE_FOLDER", "local function buildSnapshot()")
@@ -219,6 +351,11 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertLess(close.index("local detached = stopLive()"), close.index("if not detached then"))
         self.assertLess(close.index("if not detached then"), close.index('currentSession.endReason = "closed"'))
         self.assertLess(close.index('currentSession.endReason = "closed"'), close.rindex("saveNow()"))
+
+    def test_close_failure_message_has_no_retry_promise(self) -> None:
+        close = section("closeBtn.MouseButton1Click:Connect", "-- Kickoff")
+        self.assertIn('titleLabel.Text = "Could not detach the observer safely. Close anyway and reload the client."', close)
+        self.assertNotIn("Retry, or", close)
 
 
 if __name__ == "__main__":
