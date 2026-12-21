@@ -82,8 +82,20 @@
 - [x] Keep round-trip fields within loader limits at write time (account, executor fields, sUNC text, kick message, reputation reason, ended timestamp, finding session/account lists), cap in-memory session lists, evict unweighted rows first when a category is full, and refuse to save a snapshot above 2 MiB.
 - [x] Add round-6 source-contract tests for score bounds, recommendation wording, fingerprint evidence and marker reachability, round-trip clamps and size guard, eviction preference, and bounded hook paths.
 
+## Seventh-round fixes (Live observer lifecycle and GUI fit)
+
+- [x] Write the Live observer states and allowed moves as a checked transition table (`off`, `installing`, `on`, `pausing`, `paused`, `resuming`, `detaching`, `detach failed`, `closed`); refuse and warn on any other move, and route install, pause, detach, Close, Wipe, and GUI/game shutdown through it.
+- [x] Give the hook a reentrancy guard, keep one instrumentation pass per call, call the original `__namecall` with the same `self` and arguments, return its exact result without a `pcall` wrapper, and report hook instrumentation errors in the profiler error count.
+- [x] Refuse double installs by checking the state, installed flag, hook slot, and detach-failed flag; map failed relocks and rollbacks to `detach failed`; make detach restore the original only when the metatable entry is still this observer's hook.
+- [x] Cover every exit: pause, Close normal/save-failed/anyway paths, Wipe, hook error, place change in the Live loop, `ScreenGui.Destroying`, `game.Destroying`, and character respawn; failed detaches warn to executor output and keep the load guard set; respawn resets the diff baseline and cancels in-flight outcome monitors.
+- [x] Reset the suspicious-remote cache on Wipe and confirm every finding-level, weight, baseline, reputation, merge, and eviction change bumps the version read by the Live hook.
+- [x] Fit the GUI to small viewports with a viewport-updated `UIScale` and centered anchor; wrap long title-bar warnings, truncate header info without overlap, wrap rows with dynamic heights, show full remote names in the Live tab, and disconnect the viewport listener on shutdown.
+- [x] Add round-7 source-contract tests for the state table, hook wrapper and install/detach guards, every exit path, cache invalidation, and GUI fit/wrapping.
+
 ## Runtime validation still needed
 
 - [ ] In an authorized Roblox test place, verify Live attaches only after clicking, pauses by detaching, and handles a changed `__namecall` entry without overwriting it.
 - [ ] In an authorized test place, confirm each temporary character property is restored when unchanged, left untouched if independently changed, and cleaned up when Close is clicked mid-probe.
 - [ ] Verify save/load, schema-7 migration, Wipe behavior, and clipboard export using an executor that supports those APIs.
+- [ ] In an authorized test place, exercise Live pause, Wipe, Close, GUI removal, respawn, and a place change; confirm the metatable is restored or a detach-failed warning is visible and the observer cannot be installed again.
+- [ ] In an authorized test place, check the title bar, warnings, Live remote list, and wrapped rows at the smallest supported window size.
