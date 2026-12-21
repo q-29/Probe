@@ -27,6 +27,8 @@ local HttpService = game:GetService("HttpService")
 local UserInputService = game:GetService("UserInputService")
 local player = Players.LocalPlayer
 
+-- No-network rule: this script makes no HTTP requests and loads no remote content.
+-- HttpService is used only for local JSONEncode/JSONDecode; sUNC names are checked with type() only.
 local SCHEMA = 8
 local LEGACY_SCHEMA = 7
 local MAX_SESSIONS = 60
@@ -366,6 +368,8 @@ end
 -- ============================================================
 -- Evidence comes only from flagged (warn/fail) findings that are not baseline or confirmed benign:
 -- remote names, script names, matched source keywords, and executor global names.
+-- Forward declarations: section 7 assigns these; section 5 fingerprint evidence reads them at runtime.
+local Reputation, Baseline, findingKey
 local FingerprintDB = {
     known = {
         {name="Hyperion / Byfron", type="client integrity", approach="binary + server",
@@ -634,12 +638,12 @@ local CATEGORIES = {"environment","hooks","remotes","scripts","character","attri
 local MAX_FINDING_INDEX = MAX_FINDINGS_PER_CATEGORY * #CATEGORIES
 for _, c in ipairs(CATEGORIES) do findings[c] = {} end
 
-local Reputation = {entries = {}}
-local Baseline = {}  -- set of keys marked baseline (excluded from score)
+Reputation = {entries = {}}
+Baseline = {}  -- set of keys marked baseline (excluded from score)
 local findingsVersion = 0  -- bumped whenever a finding's level or weight can change
 local SEV = {skip=0, ok=1, info=2, warn=3, fail=4}
 
-local function findingKey(cat, entry)
+findingKey = function(cat, entry)
     return entry.key or (cat .. "|" .. entry.text)
 end
 
@@ -753,6 +757,8 @@ local STORAGE_FOLDER = "ACProbeV7"
 local storagePath
 local sessionHistory = {}
 local loadNotice = nil
+-- Forward declarations: Outcomes is assigned in section 8 and Arch in section 10.
+-- Snapshot, load, and merge helpers below run only after that setup.
 local Outcomes, Arch
 
 local function getStoragePath()
@@ -1449,6 +1455,8 @@ local function installProfilerHook()
 end
 
 local function detachProfilerHook()
+    -- Detach rule: restore the saved original only when the metatable entry is still our hook.
+    -- A changed entry is reported as detach failed and is never overwritten; failed detach blocks new installs.
     Profiler.active = false
     Profiler.hookBusy = false
     if not Profiler.installed then return not Profiler.detachFailed end
@@ -2328,6 +2336,7 @@ local wipeBtn   = makeButton("Wipe",      0.10, -2, Color3.fromRGB(100, 50, 50))
 local closeBtn  = makeButton("Close",     0.10, -2, Color3.fromRGB(120, 50, 50));   closeBtn.Position  = UDim2.new(0.88, 14, 0, 0)
 
 -- Render helpers
+-- Forward declaration: AutoProbe is assigned in section 14; renderers read its results.
 local AutoProbe
 local levels = {
     ok={icon="✓",color=Color3.fromRGB(80,200,120)}, info={icon="•",color=Color3.fromRGB(140,160,210)},
@@ -2594,6 +2603,7 @@ local function renderOutcomes()
     end
 end
 
+-- Forward declaration: renderAll is assigned after the renderers below.
 local renderAll
 local function notify(text)
     titleLabel.Text = "  Anticheat Probe v7 — " .. text
@@ -2802,8 +2812,10 @@ end
 -- 14. AutoProbe (explicitly confirmed, cancellable, conditional cleanup)
 -- ============================================================
 AutoProbe = {results = {}, running = false, cancelRequested = false, autoLive = false, liveGeneration = 0}
+-- Shared Live state read by Probe auto-live and the Live buttons.
 local liveOn = false
 local liveGeneration = 0
+-- Forward declaration: stopLive is assigned in section 15; runAutoProbes and Close call it.
 local stopLive
 
 local function snapshotCounts()
@@ -2880,6 +2892,9 @@ local function runPropertyProbe(name, char, target, property, transform, waitSec
         target[property] = probeValue
         applied = true
     end, function()
+        -- Restore rule: restore only when this is still the active character's current Humanoid
+        -- and the value still equals our probe value; otherwise preserve the newer value.
+        -- Read the value back and report a failure if the restore does not hold.
         if not applied then return true end
         if not char.Parent or player.Character ~= char or target.Parent ~= char
            or char:FindFirstChildOfClass("Humanoid") ~= target then
@@ -3121,6 +3136,7 @@ stopLive = function()
     liveGeneration = liveGeneration + 1
     liveOn = false
     Profiler.active = false
+    -- Pause, Wipe, and Close share this detach path; failed detach blocks another install.
     local state = Profiler.state
     local detached
     if state == "on" then
@@ -3254,6 +3270,7 @@ exportBtn.MouseButton1Click:Connect(function()
         notify("JSON failed: encode failed: " .. tostring(json))
         task.wait(1); exportBtn.Text = "JSON"; return
     end
+    -- Explicit-only rule: copy the JSON report only from this user click.
     local copied, copyErr = pcall(setclipboard, json)
     if not copied then
         exportBtn.Text = "Copy err"

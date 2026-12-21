@@ -10,6 +10,13 @@
 
 ## Completed
 
+### Eleventh-round fixes (safety invariants, README numbers, readability)
+
+- [x] Added a short safety invariant list to README, with one named source-contract test for each invariant and a note that runtime behavior still needs a live Roblox client.
+- [x] Audited README numbers against `main.lua`: score bands (0–14, 15–34, 35–59, 60–84, 85–100), caps, probe amounts and timings, file limits, and schema 7/8; added a source-contract check for these numbers.
+- [x] Read `main.lua` for section order and helper order, forward-declared section 7 state and `findingKey` before section 5 fingerprint evidence used them, marked other forward declarations, and added comments for the restore rule, detach rule, no-network rule, and explicit clipboard rule.
+- [x] Checked `main` history, repository files, branch cleanup, and the overnight-run note in README's development section.
+
 ### Tenth-round fixes (no-network, no-execution, file writes, clipboard audit)
 
 - [x] Audited every network and loader name: no request, `http_request`, `syn.request`, `loadstring`, `require`, `import`, `getasset`, `firesignal`, `queue_on_teleport`, or `queueonteleport` call exists; `request`, `http_request`, `loadstring`, `getcustomasset`, `getscriptbytecode`, `getreg`, `getgc`, `getloadedmodules`, and `firesignal` appear only as sUNC presence-list names checked with `type()`. `HttpService` is used only for local `JSONEncode`/`JSONDecode`, with no HTTP request method.

@@ -1573,6 +1573,360 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertNotIn("setclipboard", section("local function saveNow()", "local function persistLoad()"))
         self.assertNotIn("setclipboard", section("local wipeArmedUntil, wipeArmToken = 0, 0", "local closePending"))
 
+    def test_safety_invariant_1_read_only_scans(self) -> None:
+        """Safety invariant 1: Read-only scans."""
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+        self.assertIn("1. **Read-only scans**", readme)
+        scan = section("-- 12. Local scan probes (read-only)", "-- 13. GUI")
+        for bad in (
+            ":FireServer(", ":InvokeServer(", ":FireAllClients(", ":InvokeClient(",
+            "SetAttribute(", ":SetAttribute(", ":Destroy(", "ClearAllChildren(",
+            "Instance.new(", ".Parent =", ".WalkSpeed =", ".JumpPower =", ".HipHeight =",
+            "MoveTo(", "PivotTo(", "ApplyImpulse(", ":Kick(", "TeleportService",
+            "writefile(", "appendfile(", "http_request", "syn.request",
+        ):
+            self.assertNotIn(bad, scan, bad)
+        hooks = section("local function probe_hooks()", "local function probe_remotes()")
+        self.assertNotIn("Instance.new", hooks)
+        for read_call in (
+            "ReplicatedStorage:GetDescendants()", "CollectionService:GetAllTags()",
+            "inst:GetAttributes()", "pcall(getconnections, t.signal)",
+            "pcall(getscriptclosure, d)", "debug.getinfo", "rawget, mt, key",
+        ):
+            self.assertIn(read_call, scan)
+
+    def test_safety_invariant_2_no_network_or_remote_loading(self) -> None:
+        """Safety invariant 2: No network or remote loading."""
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+        self.assertIn("2. **No network or remote loading**", readme)
+        code = strip_lua(SOURCE)
+        for pattern in (
+            r"\brequest\s*\(", r"\bhttp_request\s*\(", r"\bsyn\s*\.\s*request\b",
+            r"\bloadstring\s*\(", r"\brequire\s*\(", r"\bimport\s*\(",
+            r"\bgetcustomasset\s*\(", r"\bgetasset\s*\(", r"\bHttpGet\s*\(",
+            r"\bHttpPost\s*\(", r"\bsocket\s*[:.]",
+            r"HttpService\s*[:.]\s*(?!JSONEncode\b|JSONDecode\b)[A-Za-z_]\w*",
+        ):
+            self.assertIsNone(re.search(pattern, code), pattern)
+        refs = re.findall(r"HttpService\s*[:.]\s*([A-Za-z_]\w*)", code)
+        self.assertEqual(sorted(set(refs)), ["JSONDecode", "JSONEncode"])
+        self.assertNotIn("http://", SOURCE)
+        self.assertNotIn("https://", SOURCE)
+
+    def test_safety_invariant_3_no_text_execution(self) -> None:
+        """Safety invariant 3: No text execution."""
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+        self.assertIn("3. **No text execution**", readme)
+        code = strip_lua(SOURCE)
+        for pattern in (
+            r"\bloadstring\s*\(", r"(?<![.:\w])load\s*\(", r"\bloadfile\s*\(",
+            r"\bdofile\s*\(", r"\brequire\s*\(", r"\bsetfenv\s*\(",
+        ):
+            self.assertIsNone(re.search(pattern, code), pattern)
+        persist = section("local function persistLoad()", "local function persistDelete()")
+        self.assertIn("local okDecode, data = pcall(function() return HttpService:JSONDecode(content) end)", persist)
+        self.assertIn('if data.schema ~= SCHEMA and data.schema ~= LEGACY_SCHEMA then', persist)
+        self.assertIn('if data.placeId ~= game.PlaceId then return nil, "saved file is for a different place" end', persist)
+        self.assertIsNone(re.search(r"\bloadstring\b|\bloadfile\b|\bdofile\b|\brequire\b", strip_lua(persist)))
+        scripts = section("local function probe_scripts()", "local function probe_character()")
+        self.assertIn("local okD, sourceText = pcall(decompile, fn)", scripts)
+        self.assertIn("local kw2 = anyMatch(fnSrc, SIG.source)", scripts)
+        self.assertNotIn("fn(", scripts)
+        self.assertNotIn("fnSrc(", scripts)
+        compat = section("local function runCompat()", "local sUNC = {")
+        self.assertIn("local ok, src = pcall(decompile, d)", compat)
+        self.assertIn('#src > 0 then', compat)
+        self.assertNotIn("src(", compat)
+        hooks = section("local function probe_hooks()", "local function probe_remotes()")
+        self.assertIn("local dsrc = safe(decompile, fn)", hooks)
+        self.assertIn("local kw = anyMatch(dsrc, SIG.source)", hooks)
+        self.assertNotIn("dsrc(", hooks)
+
+    def test_safety_invariant_4_confirmed_character_probes(self) -> None:
+        """Safety invariant 4: Confirmed character probes."""
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+        self.assertIn("4. **Confirmed character probes**", readme)
+        confirm = section("probeBtn.MouseButton1Click:Connect(function()", "liveBtn.MouseButton1Click:Connect(function()")
+        self.assertIn("if os.clock() > probeArmedUntil then", confirm)
+        self.assertIn("probeArmedUntil = os.clock() + 5", confirm)
+        self.assertIn('probeBtn.Text = "Confirm probe"', confirm)
+        self.assertIn("task.delay(5", confirm)
+        auto = section("-- 14. AutoProbe (explicitly confirmed", "-- 15. Runner + Live + Buttons")
+        for forbidden in ("Position =", "CFrame =", "Noclip", "Teleport", ":MoveTo(", ":PivotTo("):
+            self.assertNotIn(forbidden, auto, forbidden)
+        self.assertIn('runPropertyProbe("WalkSpeed +20%", char, hum, "WalkSpeed", function(value) return value * 1.2 end, 2)', auto)
+        self.assertIn('runPropertyProbe("JumpPower +50%", char, hum, "JumpPower", function(value) return value * 1.5 end, 2)', auto)
+        self.assertIn('runPropertyProbe("HipHeight +3", char, hum, "HipHeight", function(value) return value + 3 end, 2)', auto)
+        self.assertIn("task.wait(0.5)", auto)
+        self.assertLess(auto.index("local cleanupCallOk, cleanupResult, cleanupDetail = pcall(teardown)"),
+                        auto.index("local observed = {}"))
+        probe = section("local function runPropertyProbe(", "local function runAutoProbes()")
+        self.assertEqual(probe.count('or char:FindFirstChildOfClass("Humanoid") ~= target'), 2)
+        self.assertLess(probe.index("target[property] = probeValue"), probe.index("applied = true"))
+        self.assertIn('if current ~= probeValue then return true, "value changed independently; preserved" end', probe)
+        self.assertIn("if restored ~= original then", probe)
+        self.assertIn("Restore rule:", probe)
+
+    def test_safety_invariant_5_opt_in_live_safe_detach(self) -> None:
+        """Safety invariant 5: Opt-in Live with safe detach."""
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+        self.assertIn("5. **Opt-in Live with safe detach**", readme)
+        self.assertIn('state = "off"', section("local Profiler = {", "local LIVE_MOVES"))
+        kickoff = section("-- 16. Kickoff", "")
+        self.assertNotIn("startLive()", kickoff)
+        self.assertNotIn("installProfilerHook()", kickoff)
+        probe_btn = section("probeBtn.MouseButton1Click:Connect(function()", "liveBtn.MouseButton1Click:Connect(function()")
+        self.assertLess(probe_btn.index('probeBtn.Text = "Confirm probe"'), probe_btn.index("if not startLive() then return end"))
+        live_btn = section("liveBtn.MouseButton1Click:Connect", "exportBtn.MouseButton1Click:Connect")
+        self.assertIn("if liveOn then", live_btn)
+        self.assertIn("else startLive() end", live_btn)
+        install = section("local function installProfilerHook()", "local function detachProfilerHook()")
+        self.assertIn("Profiler.installed or Profiler.hook ~= nil or Profiler.detachFailed", install)
+        self.assertIn("return old(self, ...)", install)
+        detach = section("local function detachProfilerHook()", "local function onLiveCharacterChanged()")
+        self.assertIn("Detach rule:", detach)
+        self.assertIn("if not ok or not mt or mt.__namecall ~= Profiler.hook then", detach)
+        self.assertIn("Profiler.detachFailed = true", detach)
+        self.assertIn("local restored = pcall(function() mt.__namecall = Profiler.original end)", detach)
+        self.assertIn("local relocked = pcall(setreadonly, mt, true)", detach)
+        start = section("local function startLive()", "stopLive = function()")
+        self.assertIn("if Profiler.detachFailed then", start)
+        stop = section("stopLive = function()", "local function handleObserverShutdown")
+        self.assertIn('moveLiveState("pausing")', stop)
+        self.assertIn('moveLiveState("detaching")', stop)
+        self.assertIn('moveLiveState("detach failed")', stop)
+        self.assertIn('detached and "Live: Paused" or "Detach failed"', stop)
+
+    def test_safety_invariant_6_observation_only_claims(self) -> None:
+        """Safety invariant 6: Observation-only claims."""
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+        self.assertIn("6. **Observation-only claims**", readme)
+        hooks = section("local function probe_hooks()", "local function probe_remotes()")
+        self.assertIn("cause not established", hooks)
+        self.assertIn("heuristic", hooks)
+        probe = section("local function probeOne(name", "local function runPropertyProbe")
+        self.assertIn("remote calls during observation window (not attributed)", probe)
+        outcomes = section("function Outcomes.startMonitor", "-- 9. Behavioral profiler")
+        self.assertIn("temporal proximity is not causation", outcomes)
+        render_outcomes = section("local function renderOutcomes()", "local renderAll")
+        self.assertIn("cause is unknown", render_outcomes)
+        self.assertIn("position >15 studs", render_outcomes)
+        recs = section("local function generateRecommendations()", "-- 12. Local scan probes")
+        code = "\n".join(line for line in recs.splitlines() if not line.lstrip().startswith("--")).lower()
+        for banned in ("safe", "undetect", "ban-proof", "ban proof", "bypass", "evade", "conceal", "avoid detection"):
+            self.assertNotIn(banned, code, banned)
+        self.assertIn("The cause is unverified", recs)
+        self.assertIn("does not establish validation or causation", recs)
+        self.assertIn("it is not proof about server-side protection or account standing", recs)
+        self.assertIn("not proof of identity", SOURCE)
+
+    def test_safety_invariant_7_safe_files_and_wipe(self) -> None:
+        """Safety invariant 7: Safe files and Wipe."""
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+        self.assertIn("7. **Safe files and Wipe**", readme)
+        self.assertIn("No other files are written", readme)
+        storage = section("local STORAGE_FOLDER", "local function buildSnapshot()")
+        self.assertIn('local STORAGE_FOLDER = "ACProbeV7"', storage)
+        self.assertIn('STORAGE_FOLDER .. "/" .. tostring(game.PlaceId) .. ".json"', storage)
+        self.assertIn('"ACProbe_" .. tostring(game.PlaceId) .. ".json"', storage)
+        save = section("local function saveNow()", "local function persistLoad()")
+        self.assertIn("if #enc > MAX_SNAPSHOT_BYTES then", save)
+        self.assertLess(save.index("#enc > MAX_SNAPSHOT_BYTES"), save.index("pcall(writefile, getStoragePath(), enc)"))
+        load = section("local function persistLoad()", "local function persistDelete()")
+        self.assertIn("if #content > MAX_SNAPSHOT_BYTES then return nil, \"saved file is larger than \" .. MAX_SNAPSHOT_BYTES .. \" bytes\" end", load)
+        self.assertIn("local okDecode, data = pcall(function() return HttpService:JSONDecode(content) end)", load)
+        self.assertIn('if data.schema ~= SCHEMA and data.schema ~= LEGACY_SCHEMA then', load)
+        compat = section("local function runCompat()", "local sUNC = {")
+        self.assertIn('pcall(isfolder, "ACProbeV7")', compat)
+        self.assertIn('if ready then prefix = "ACProbeV7/" end', compat)
+        self.assertIn("ACProbe_v%d_compat_", compat)
+        self.assertIn("if not cleaned and safe(isfile, p) == true then compatTempLeftover = p end", compat)
+        wipe = section("local wipeArmedUntil, wipeArmToken = 0, 0", "local closePending")
+        self.assertIn("local fileDeleted, deleteErr = persistDelete()", wipe)
+        self.assertIn("local compatDeleted, compatErr = true, nil", wipe)
+        self.assertIn("local fullyWiped = fileDeleted and compatDeleted", wipe)
+        self.assertIn('fullyWiped and "Wiped" or "Memory only"', wipe)
+        self.assertIn('issues[#issues+1] = "saved file not deleted: "', wipe)
+        self.assertIn('issues[#issues+1] = "compatibility temporary file not deleted: "', wipe)
+        self.assertEqual(SOURCE.count("pcall(writefile,"), 2)
+        self.assertIsNone(re.search(r"\bappendfile\s*\(", strip_lua(SOURCE)))
+
+    def test_safety_invariant_8_explicit_only_clipboard(self) -> None:
+        """Safety invariant 8: Explicit-only clipboard."""
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+        self.assertIn("8. **Explicit-only clipboard**", readme)
+        export = section("exportBtn.MouseButton1Click:Connect", "local wipeArmedUntil")
+        self.assertEqual(export.count("pcall(setclipboard, json)"), 1)
+        self.assertIn("pcall(buildSnapshot)", export)
+        self.assertIn("pcall(HttpService.JSONEncode, HttpService, payload)", export)
+        self.assertIn("payload.exportedAt = os.time()", export)
+        self.assertEqual(SOURCE.count("pcall(setclipboard, json)"), 1)
+        call_at = SOURCE.index("pcall(setclipboard, json)")
+        self.assertGreaterEqual(call_at, SOURCE.index("exportBtn.MouseButton1Click:Connect"))
+        self.assertLess(call_at, SOURCE.index("local wipeArmedUntil"))
+        code = strip_lua(SOURCE)
+        self.assertEqual(len(re.findall(r"pcall\s*\(\s*setclipboard\s*,", code)), 1)
+        self.assertIsNone(re.search(r"\bsetclipboard\s*\(", code))
+        compat = section("local function runCompat()", "local sUNC = {")
+        self.assertIn('function() return type(setclipboard) == "function", "available" end', compat)
+        self.assertNotIn("pcall(setclipboard", compat)
+        self.assertNotIn("setclipboard", section("-- 16. Kickoff", ""))
+
+    def test_safety_invariant_9_bounded_work_and_clean_shutdown(self) -> None:
+        """Safety invariant 9: Bounded work and clean shutdown."""
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+        self.assertIn("9. **Bounded work and clean shutdown**", readme)
+        for decl in (
+            "local MAX_SCAN_INSTANCES = 5000", "local MAX_SCAN_SECONDS = 2",
+            "local MAX_GLOBAL_KEYS = 2000", "local MAX_CALL_ARGS = 16",
+            "local MAX_REMOTES = 128", "local MAX_OUTCOME_MONITORS = 16",
+            "local MAX_SESSIONS = 60", "local MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024",
+        ):
+            self.assertEqual(SOURCE.count(decl), 1, decl)
+        self.assertIn("monitorSeconds = 4,", SOURCE)
+        self.assertIn("MAX = 200,", SOURCE)
+        scan = section("-- 12. Local scan probes (read-only)", "-- 13. GUI")
+        self.assertGreaterEqual(scan.count("scanBudgetSpent(startedAt, checked)"), 5)
+        self.assertGreaterEqual(scan.count("scanStopReason()"), 5)
+        compat = section("local function runCompat()", "-- 4. sUNC shape check")
+        self.assertIn("if checked >= MAX_SCAN_INSTANCES then", compat)
+        outcomes = section("function Outcomes.startMonitor", "-- 9. Behavioral profiler")
+        self.assertIn("local maxAttempts = math.ceil(Outcomes.monitorSeconds / 0.2) + 1", outcomes)
+        self.assertIn("if #Outcomes.entries > Outcomes.MAX then table.remove(Outcomes.entries, 1) end", outcomes)
+        prof = section("local function recordCall(remoteName, method, args, caller)", "local function callstackTrace()")
+        self.assertIn("local bucket = Profiler.remoteKinds >= MAX_REMOTES", prof)
+        self.assertIn("elseif p.shapeKinds < 64 then", prof)
+        self.assertIn("elseif p.callerKinds < 64 then", prof)
+        idle = section("local function waitForIdle(timeoutSeconds)", "local probes = {")
+        self.assertIn("local maxAttempts = math.ceil(limit / 0.05) + 1", idle)
+        self.assertIn("attempts < maxAttempts and os.clock() < deadline", idle)
+        close = section("closeBtn.MouseButton1Click:Connect", "-- 16. Kickoff")
+        self.assertIn("if not waitForIdle(10) then", close)
+        self.assertIn("Close timed out while work was still stopping; click Close again", close)
+        self.assertIn("closePending = false", close)
+        self.assertIn('closeBtn.Text = "Close"', close)
+        kickoff = section("-- 16. Kickoff", "")
+        self.assertIn("if not waitForIdle(10) then", kickoff)
+
+    def test_safety_invariant_10_read_only_or_presence_only_executor_apis(self) -> None:
+        """Safety invariant 10: Read-only or presence-only executor APIs."""
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+        self.assertIn("10. **Read-only or presence-only executor APIs**", readme)
+        code = strip_lua(SOURCE)
+        for name in ("getscriptbytecode", "getreg", "getgc", "getloadedmodules"):
+            self.assertIsNone(re.search(r"\b" + name + r"\b", code), name)
+        self.assertEqual(len(re.findall(r"\bgetscriptclosure\b", code)), 2)
+        self.assertIn("type(getscriptclosure) ==", code)
+        scripts = section("local function probe_scripts()", "local function probe_character()")
+        self.assertIn('if okC and type(fn) == "function" then', scripts)
+        self.assertIn("local kw2 = anyMatch(fnSrc, SIG.source)", scripts)
+        self.assertNotIn("fn(", scripts)
+        self.assertNotIn("fnSrc(", scripts)
+        compat = section("local function runCompat()", "local sUNC = {")
+        self.assertIn("local ok, src = pcall(decompile, d)", compat)
+        self.assertNotIn("src(", compat)
+        hooks = section("local function probe_hooks()", "local function probe_remotes()")
+        self.assertIn("local dsrc = safe(decompile, fn)", hooks)
+        self.assertIn("local kw = anyMatch(dsrc, SIG.source)", hooks)
+        self.assertNotIn("dsrc(", hooks)
+        conns = section("local function probe_connections()", "local function probe_behavioral()")
+        self.assertIn("local ok, conns = pcall(getconnections, t.signal)", conns)
+        self.assertNotIn("Disconnect", conns)
+        sunc = section("local function runSUNC()", "-- 5. Candidate fingerprints")
+        for name in ("getscriptbytecode", "getreg", "getgc", "getloadedmodules"):
+            self.assertIn('"' + name + '"', sunc)
+
+    def test_readme_numbers_match_source_constants(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        readme = (root / "README.md").read_text(encoding="utf-8")
+        self.assertIn('Score bands are 0–14 "No scored signals", 15–34 "Low signals", 35–59 "Some signals", 60–84 "Many signals", and 85–100 "Numerous signals".', readme)
+        bands = section("local function threatBand(s)", "local function renderRecommendations()")
+        for snippet in (
+            'if s < 15 then return "No scored signals"',
+            'elseif s < 35 then return "Low signals"',
+            'elseif s < 60 then return "Some signals"',
+            'elseif s < 85 then return "Many signals"',
+            'else return "Numerous signals"',
+        ):
+            self.assertIn(snippet, bands)
+        self.assertIn("local SCHEMA = 8", SOURCE)
+        self.assertIn("local LEGACY_SCHEMA = 7", SOURCE)
+        self.assertIn("Saved schema 7 and schema 8 snapshots are accepted.", readme)
+        self.assertIn("ACProbe_v8_compat_", readme)
+        caps = {
+            "MAX_SESSIONS": 60, "MAX_REPUTATION": 2000, "MAX_BASELINE": 2000,
+            "MAX_FINDING_TEXT": 2048, "MAX_FINDINGS_PER_CATEGORY": 500,
+            "MAX_FINDING_COUNT": 1000000, "MAX_REMOTE_NAME": 255,
+            "MAX_SCRIPT_PATH": 1024, "MAX_KEY_LENGTH": 4096, "MAX_WEIGHT": 10000,
+            "MAX_REASON_TEXT": 500, "MAX_KICK_TEXT": 500, "MAX_ACCOUNT_TEXT": 64,
+            "MAX_EXECUTOR_TEXT": 100, "MAX_SUNC_TEXT": 32,
+            "MAX_OUTCOME_CONSEQUENCES": 16, "MAX_REMOTES": 128,
+            "MAX_OUTCOME_MONITORS": 16, "MAX_SCAN_INSTANCES": 5000,
+            "MAX_SCAN_SECONDS": 2, "MAX_GLOBAL_KEYS": 2000, "MAX_CALL_ARGS": 16,
+        }
+        for name, value in caps.items():
+            match = re.search(r"^local " + name + r" = ([0-9]+)$", SOURCE, re.M)
+            self.assertIsNotNone(match, name)
+            self.assertEqual(int(match.group(1)), value, name)
+        self.assertIn("local MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024", SOURCE)
+        self.assertEqual(2 * 1024 * 1024, 2097152)
+        for phrase in (
+            "2,097,152 bytes (2 MiB)", "limit 2097152",
+            "larger than 2097152 bytes", "above 2 MiB", "saved snapshot files at 2 MiB",
+        ):
+            self.assertIn(phrase, readme)
+        auto = section("-- 14. AutoProbe (explicitly confirmed", "-- 15. Runner + Live + Buttons")
+        for snippet in (
+            "function(value) return value * 1.2 end, 2",
+            "function(value) return value * 1.5 end, 2",
+            "function(value) return value + 3 end, 2",
+            "task.wait(0.5)",
+        ):
+            self.assertIn(snippet, auto)
+        for snippet in (
+            "WalkSpeed +20%, JumpPower +50%, HipHeight +3, 2 s each",
+            "probeArmedUntil = os.clock() + 5", "wipeArmedUntil = os.clock() + 3",
+            "monitorSeconds = 4", "Magnitude > 15", "waitForIdle(10)",
+        ):
+            self.assertIn(snippet, SOURCE)
+        self.assertIn("MAX_FINDING_INDEX = MAX_FINDINGS_PER_CATEGORY * #CATEGORIES", SOURCE)
+        cats = re.search(r"local CATEGORIES = \{([^}]*)\}", SOURCE).group(1)
+        self.assertEqual(len(re.findall(r'"[^"]+"', cats)), 8)
+        self.assertIn("4,000 keys (500 per category across 8 categories)", readme)
+        tabs = re.search(r"local tabs = \{([^}]*)\}", SOURCE).group(1)
+        self.assertEqual(len(re.findall(r'"[^"]+"', tabs)), 10)
+        self.assertEqual(len(re.findall(r"= makeButton\(", SOURCE)), 6)
+        self.assertEqual(len(re.findall(r"^--\s+(\d+)\)", SOURCE[:SOURCE.index("local MAX_FINDINGS_PER_CATEGORY")], re.M)), 16)
+        self.assertEqual(len(re.findall(r"^-- =+\n-- (\d+)\.", SOURCE, re.M)), 16)
+        self.assertIn("16 sections", readme)
+        self.assertIn("six bottom controls", readme)
+        self.assertIn("six buttons", readme)
+
+    def test_top_level_helpers_are_declared_before_use(self) -> None:
+        section5 = section("-- 5. Candidate fingerprints", "local FingerprintDB = {")
+        self.assertIn("local Reputation, Baseline, findingKey", section5)
+        self.assertIn("Forward declarations: section 7 assigns these", section5)
+        for declaration in (
+            "Reputation = {entries = {}}",
+            "Baseline = {}  -- set of keys marked baseline (excluded from score)",
+            "findingKey = function(cat, entry)",
+        ):
+            self.assertIn(declaration, SOURCE)
+        self.assertNotIn("local Reputation = {entries = {}}", SOURCE)
+        self.assertNotIn("local Baseline = {}", SOURCE)
+        self.assertNotIn("local function findingKey(", SOURCE)
+        evidence = section("local function fingerprintEvidence()", "local function scoreFingerprint(")
+        self.assertIn('findingKey("remotes", e)', evidence)
+        self.assertIn("Baseline[key]", evidence)
+        self.assertIn("Reputation.Get(key)", evidence)
+        for snippet in (
+            "Forward declaration: AutoProbe is assigned in section 14",
+            "Forward declaration: renderAll is assigned after the renderers below.",
+            "Forward declaration: stopLive is assigned in section 15",
+            "Forward declarations: Outcomes is assigned in section 8 and Arch in section 10.",
+        ):
+            self.assertIn(snippet, SOURCE)
+
     def test_repository_files_gitignore_and_todo_order(self) -> None:
         root = Path(__file__).resolve().parents[1]
         actual = set()
