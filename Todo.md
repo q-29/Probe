@@ -52,6 +52,17 @@
 - [x] Replace forward-looking empty-state text in the Recs and Fingerprint tabs with statements of fact.
 - [x] Add source-contract tests for the third-round fixes and update README/Todo.
 
+## Fourth-round fixes (guard the earlier rounds)
+
+- [x] Mark saved session rows that carry no finding details (`detailsOmitted`) and skip them in the Changes tab, so a header-only older session is not compared as if it had no findings.
+- [x] Raise the loaded session finding-index limit from 2,000 to 4,000 so it matches the 500-per-category runtime cap across 8 categories, and give every writer, loader, and merge limit one named constant at the top of `main.lua` (snapshot size, finding count, remote/path/key/weight/reason/kick/session/account/executor/sUNC/outcome text limits, and timestamp clamp).
+- [x] Make `saveNow` return a named failure and show it in the title bar for scans, probes, Detections clicks, and Close; Close now keeps the window open with a named save failure and a second click closes without saving.
+- [x] Name refused actions in the title bar: Run All, Probe, Live, Wipe, and JSON now say why they were refused or which step failed; a failed probe cleanup or restore is also named in the title bar; Wipe names the reason the saved file was not deleted.
+- [x] Report why a saved snapshot was not loaded in the Overview tab.
+- [x] Add `tests/test_source_helpers.py`: a dependency-free tokenizer check that every local function is defined once, every one is used, and every bare call resolves to a local or a known global. It is not a full parser and does not model block scope or shadowing.
+- [x] Align the Controls section of README with the on-screen bottom-bar labels and order, and list the same control flow in the Recs tab.
+- [x] Add source-contract tests for the fourth-round fixes.
+
 ## Runtime validation still needed
 
 - [ ] In an authorized Roblox test place, verify Live attaches only after clicking, pauses by detaching, and handles a changed `__namecall` entry without overwriting it.
