@@ -1,7 +1,23 @@
 -- Anticheat Probe v7 — client-side diagnostics for authorized test environments.
 -- Read-only by default. Live observation and temporary character probes require explicit action.
--- Layout: executor/compat -> fingerprints/hook checks -> findings/persistence -> outcomes/profiler
--- -> architecture/recommendations -> scan probes -> GUI -> AutoProbe -> runner/buttons -> kickoff.
+--
+-- Map (in file order; each section below has a matching boxed marker):
+--  1) Primitives — executor function fallbacks used by every later section
+--  2) Executor identity (compact) — name, version, OS guess, and evidence
+--  3) Compat (execution-based) — feature checks; sets `features`
+--  4) sUNC shape check — presence-only audit of executor function names
+--  5) Candidate fingerprints — equal-weight keyword markers, heuristic only
+--  6) Local hook visibility heuristics — local `__namecall`/debug inspection
+--  7) Findings + reputation + persistence — bounded state, snapshot save/load/merge
+--  8) Client-visible changes — outcomes watched near monitored calls
+--  9) Behavioral profiler — Live `__namecall` observer and call records
+-- 10) Architecture classifier — signal summary from findings and profiles
+-- 11) Recommendation engine — next-step text derived from the above
+-- 12) Local scan probes (read-only) — hooks, remotes, scripts, character, attributes, tags, connections, behavioral
+-- 13) GUI — window, tabs, rows, and per-tab renderers
+-- 14) AutoProbe — two-click property probes with conditional cleanup
+-- 15) Runner + Live + Buttons — scan loop, Live lifecycle, button handlers
+-- 16) Kickoff — load guard, startup checks, first scan
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -41,6 +57,7 @@ local function safe(fn, ...)
     return nil
 end
 local globalEnv = type(getgenv) == "function" and safe(getgenv) or nil
+if type(globalEnv) ~= "table" then globalEnv = nil end
 local function hasExistingProbeGui()
     local roots = {}
     local function addRoot(root) if root then roots[#roots+1] = root end end
@@ -78,17 +95,22 @@ local function clearLoadedGuard()
 end
 
 -- ============================================================
--- Primitives
+-- 1. Primitives — executor function fallbacks used by every later section
 -- ============================================================
-local getrawmt          = getrawmetatable or (debug and debug.getmetatable)
-local newcclosure       = newcclosure or function(f) return f end
-local setclipboard      = setclipboard or toclipboard or (syn and syn.write_clipboard)
+-- Each fallback is type-checked; a missing or non-function API becomes nil or a safe stub.
+local getrawmt          = type(getrawmetatable) == "function" and getrawmetatable
+    or (debug and type(debug.getmetatable) == "function" and debug.getmetatable or nil)
+local newcclosure       = type(newcclosure) == "function" and newcclosure or function(f) return f end
+local setclipboard      = type(setclipboard) == "function" and setclipboard
+    or (type(toclipboard) == "function" and toclipboard
+    or (syn and type(syn.write_clipboard) == "function" and syn.write_clipboard or nil))
 local hasNamecallMethod = type(getnamecallmethod) == "function"
 local getnamecallmethod = hasNamecallMethod and getnamecallmethod or function() return nil end
-local decompile         = decompile or (syn and syn.decompile)
+local decompile         = type(decompile) == "function" and decompile
+    or (syn and type(syn.decompile) == "function" and syn.decompile or nil)
 
 -- ============================================================
--- Executor identity (compact)
+-- 2. Executor identity (compact) — name, version, OS guess, and evidence
 -- ============================================================
 local Executor = {name="Unknown", version="?", os="unknown", confidence="low", evidence={}}
 local function detectExecutor()
@@ -133,7 +155,7 @@ end
 Executor = detectExecutor()
 
 -- ============================================================
--- Compat (execution-based)
+-- 3. Compat (execution-based) — feature checks; sets `features`
 -- ============================================================
 local Compat = {results={}, passed=0, failed=0, total=0, score=0, earned=0, possible=0}
 local features = {}
@@ -264,7 +286,7 @@ local function runCompat()
 end
 
 -- ============================================================
--- sUNC shape check
+-- 4. sUNC shape check — presence-only audit of executor function names
 -- ============================================================
 local sUNC = {present={}, missing={}, count=0, total=0}
 local function runSUNC()
@@ -299,8 +321,7 @@ local function runSUNC()
 end
 
 -- ============================================================
--- Candidate fingerprints use equal-weight keyword markers. Coverage is a heuristic, not identification.
--- High: >=80% with at least 3 hits. Medium: >=50% with at least 2 hits.
+-- 5. Candidate fingerprints use equal-weight keyword markers; heuristic only. High: >=80% with at least 3 hits; medium: >=50% with at least 2 hits.
 -- ============================================================
 local FingerprintDB = {
     known = {
@@ -414,12 +435,9 @@ local function scoreFingerprint(fp)
                 end
             end
         elseif m.kind == "global" then
-            if type(getgenv) == "function" then
-                local env = safe(getgenv)
-                if env then
-                    for k in pairs(env) do
-                        if type(k) == "string" and k:lower():find(m.kw, 1, true) then hit = true break end
-                    end
+            if type(globalEnv) == "table" then
+                for k in pairs(globalEnv) do
+                    if type(k) == "string" and k:lower():find(m.kw, 1, true) then hit = true break end
                 end
             end
         end
@@ -458,9 +476,9 @@ local function classifyFingerprint()
 end
 
 -- ============================================================
--- Local hook visibility heuristics; these do not establish experience-side detection.
+-- 6. Local hook visibility heuristics; these do not establish experience-side detection.
 -- ============================================================
-local Stealth = {tests = {}, score = 0, total = 0, detectable = false, findings = {}}
+local Stealth = {tests = {}, score = 0, total = 0}
 
 local function isC(fn)
     if typeof(fn) ~= "function" then return false end
@@ -480,7 +498,7 @@ local function isC(fn)
 end
 
 local function runStealth()
-    Stealth.tests = {}; Stealth.findings = {}
+    Stealth.tests = {}
     local function add(name, ok, msg, weight)
         table.insert(Stealth.tests, {name=name, ok=ok, msg=msg, weight=weight})
     end
@@ -524,11 +542,10 @@ local function runStealth()
         Stealth.total = Stealth.total + t.weight
         if t.ok then Stealth.score = Stealth.score + t.weight end
     end
-    Stealth.detectable = Stealth.total > 0 and (Stealth.score / Stealth.total) < 0.5
 end
 
 -- ============================================================
--- Findings + reputation + persistence
+-- 7. Findings + reputation + persistence — bounded state, snapshot save/load/merge
 -- ============================================================
 local sessionId = tostring(os.time()) .. "_" .. tostring(math.random(100000, 999999))
 local currentSession = {
@@ -980,7 +997,7 @@ local function mergeLoaded(loaded)
 end
 
 -- ============================================================
--- Client-visible changes observed near name-matched calls; timing does not establish cause.
+-- 8. Client-visible changes observed near name-matched calls; timing does not establish cause.
 -- ============================================================
 Outcomes = {
     entries = {},  -- array of {remote, at, consequences}
@@ -1089,7 +1106,7 @@ function Outcomes.startMonitor(remoteName)
 end
 
 -- ============================================================
--- Behavioral profiler (Live observation; timing is not causation)
+-- 9. Behavioral profiler (Live observation; timing is not causation)
 -- ============================================================
 local Profiler = {
     window = 60, stateWindow = 200,
@@ -1305,14 +1322,14 @@ local function detachProfilerHook()
 end
 
 -- ============================================================
--- Architecture classifier
+-- 10. Architecture classifier
 -- ============================================================
 Arch = {classification="No signals observed", confidence="low", reasons={}}
 
 local function classifyArch()
     local hooks, conns, remotes, sources, correlated = 0, 0, 0, 0, 0
     for _, e in ipairs(findings.hooks or {}) do if e.level == "warn" or e.level == "fail" then hooks = hooks + 1 end end
-    for _, e in ipairs(findings.connections or {}) do if e.level == "fail" then conns = conns + 1 end end
+    for _, e in ipairs(findings.connections or {}) do if e.level == "warn" or e.level == "fail" then conns = conns + 1 end end
     for _, e in ipairs(findings.remotes or {}) do if e.level == "warn" or e.level == "fail" then remotes = remotes + 1 end end
     for _, e in ipairs(findings.scripts or {}) do if e.level == "fail" then sources = sources + 1 end end
     for _, p in pairs(Profiler.remotes) do
@@ -1323,7 +1340,7 @@ local function classifyArch()
     Arch.reasons = {}
     local score = 0
     if hooks > 0 then score = score + 2; table.insert(Arch.reasons, hooks .. " Lua hook(s)") end
-    if conns > 0 then score = score + 2; table.insert(Arch.reasons, conns .. " AC connection(s)") end
+    if conns > 0 then score = score + 2; table.insert(Arch.reasons, conns .. " high-connection signal(s)") end
     if remotes > 0 then score = score + 1; table.insert(Arch.reasons, remotes .. " name-matched remote(s)") end
     if correlated > 0 then score = score + 3; table.insert(Arch.reasons, correlated .. " behavioral correlation(s)") end
     if sources > 0 then score = score + 2; table.insert(Arch.reasons, sources .. " source match(es)") end
@@ -1342,7 +1359,7 @@ local function classifyArch()
 end
 
 -- ============================================================
--- Recommendation engine
+-- 11. Recommendation engine
 -- ============================================================
 local Recommendations = {items = {}}
 
@@ -1361,7 +1378,8 @@ local function generateRecommendations()
     end
 
     -- From outcomes
-    local movementOutcome, positionOutcome, kickOutcome = false, false, false
+    local kickOutcome = currentSession.endReason == "kicked"
+    local movementOutcome, positionOutcome = false, false
     for _, e in ipairs(Outcomes.entries) do
         for _, c in ipairs(e.consequences) do
             if c:find("WalkSpeed") or c:find("JumpPower") or c:find("HipHeight") then movementOutcome = true end
@@ -1428,7 +1446,7 @@ local function generateRecommendations()
 end
 
 -- ============================================================
--- Local scan probes (read-only)
+-- 12. Local scan probes (read-only)
 -- ============================================================
 local function pathOf(inst)
     local p, cur, g = {}, inst, 0
@@ -1673,6 +1691,7 @@ local function probe_connections()
                 string.format("%s: %d connection(s)", t.name, #conns))
         end
     end
+    if #targets == 0 then push("connections", "skip", 0, "No character signals to inspect") end
 end
 
 local function probe_behavioral()
@@ -1690,7 +1709,7 @@ local function probe_behavioral()
 end
 
 -- ============================================================
--- GUI
+-- 13. GUI — window, tabs, rows, and per-tab renderers
 -- ============================================================
 local screenGui = Instance.new("ScreenGui")
 screenGui.Name = "ACProbeV7_" .. math.random(1000, 9999)
@@ -1698,14 +1717,24 @@ screenGui.ResetOnSpawn = false
 screenGui.IgnoreGuiInset = true
 local okP = pcall(function()
     local parent = nil
-    if type(gethui) == "function" then parent = gethui() end
+    if type(gethui) == "function" then
+        local hui = safe(gethui)
+        if typeof(hui) == "Instance" then parent = hui end
+    end
     if not parent then parent = game:GetService("CoreGui") end
     if not parent then error("no GUI parent available") end
     screenGui.Parent = parent
 end)
 if not okP then
     local playerGui = player:FindFirstChildOfClass("PlayerGui")
-    if playerGui then screenGui.Parent = playerGui else return end
+    if playerGui then
+        screenGui.Parent = playerGui
+    else
+        if type(warn) == "function" then
+            pcall(warn, "Anticheat Probe: no GUI parent available (gethui, CoreGui, and PlayerGui all failed)")
+        end
+        return
+    end
 end
 
 local main = Instance.new("Frame")
@@ -2105,7 +2134,7 @@ local function renderOutcomes()
     if #Outcomes.entries == 0 then
         addRow("Outcomes", "skip", "No outcomes yet — enable Live only in an authorized test environment")
         addRow("Outcomes", "info", "Outcomes record client-visible changes near a remote call; cause is unknown.")
-        addRow("Outcomes", "info", "Watch for: teleport-back, WalkSpeed reset, HP drop, kick, GUI change.")
+        addRow("Outcomes", "info", "Watch for: teleport-back, WalkSpeed reset, HP drop, tool removal, GUI change.")
         return
     end
     for i = #Outcomes.entries, 1, -1 do
@@ -2131,9 +2160,8 @@ local function reportFailure(label, err, suffix)
 end
 
 local function renderDetections()
-    local cats = {"remotes", "hooks", "scripts", "connections", "attributes", "tags", "character", "environment"}
     local all = {}
-    for _, cat in ipairs(cats) do
+    for _, cat in ipairs(CATEGORIES) do
         for _, f in ipairs(findings[cat] or {}) do
             local key = findingKey(cat, f)
             if f.level == "warn" or f.level == "fail" or Reputation.Get(key) == "confirmed_benign" then
@@ -2240,6 +2268,9 @@ local function renderLive()
             addRow("Live", "info", string.format("  ← %s (%d×)", callers[i2].path, callers[i2].count))
         end
     end
+    if #sorted > 20 then
+        addRow("Live", "info", string.format("  … and %d more profiles not shown", #sorted - 20))
+    end
 end
 
 local function renderStealth()
@@ -2316,7 +2347,7 @@ renderAll = function()
 end
 
 -- ============================================================
--- AutoProbe (explicitly confirmed, cancellable, conditional cleanup)
+-- 14. AutoProbe (explicitly confirmed, cancellable, conditional cleanup)
 -- ============================================================
 AutoProbe = {results = {}, running = false, cancelRequested = false, autoLive = false, liveGeneration = 0}
 local liveOn = false
@@ -2480,15 +2511,15 @@ local function runAutoProbes()
 end
 
 -- ============================================================
--- Runner + Live + Buttons
+-- 15. Runner + Live + Buttons
 -- ============================================================
 local running = false
 local startupRunning = false
 local probes = {
-    {"hooks", probe_hooks}, {"remotes", probe_remotes}, {"scripts", probe_scripts},
-    {"character", probe_character}, {"attributes", probe_attributes},
-    {"tags", probe_tags}, {"connections", probe_connections},
-    {"behavioral", probe_behavioral},
+    {"hooks", probe_hooks, "hooks"}, {"remotes", probe_remotes, "remotes"}, {"scripts", probe_scripts, "scripts"},
+    {"character", probe_character, "character"}, {"attributes", probe_attributes, "attributes"},
+    {"tags", probe_tags, "tags"}, {"connections", probe_connections, "connections"},
+    {"behavioral", probe_behavioral, "remotes"},
 }
 
 local function runAll()
@@ -2506,7 +2537,8 @@ local function runAll()
             local ok, err = pcall(p[2])
             if not ok then
                 scanOk = false
-                push(p[1], "fail", 5, "Crashed: " .. tostring(err))
+                -- Crashed probes report into a declared category so the snapshot keeps them.
+                push(p[3] or p[1], "fail", 5, "Crashed: " .. tostring(err))
             end
             saveNow()
             task.wait()
@@ -2514,7 +2546,7 @@ local function runAll()
     end)
     if not loopOk then
         scanOk = false
-        pcall(push, "runner", "fail", 5, "Scan loop crashed: " .. tostring(loopErr))
+        pcall(push, "environment", "fail", 5, "Scan loop crashed: " .. tostring(loopErr))
     end
     running = false
     currentSession.scanComplete = scanOk
@@ -2758,7 +2790,7 @@ closeBtn.MouseButton1Click:Connect(function()
 end)
 
 -- ============================================================
--- Kickoff
+-- 16. Kickoff — load guard, startup checks, first scan
 -- ============================================================
 setTab("Recs")
 titleLabel.Text = "  Anticheat Probe v7 — compat test..."
