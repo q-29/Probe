@@ -17,6 +17,22 @@ local MAX_SESSIONS = 60
 local MAX_REPUTATION = 2000
 local MAX_BASELINE = 2000
 local MAX_FINDING_TEXT = 2048
+local MAX_FINDINGS_PER_CATEGORY = 500
+local MAX_FINDING_COUNT = 1000000
+local MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024
+local MAX_REMOTE_NAME = 255
+local MAX_SCRIPT_PATH = 1024
+local MAX_KEY_LENGTH = 4096
+local MAX_WEIGHT = 10000
+local MAX_REASON_TEXT = 500
+local MAX_KICK_TEXT = 500
+local MAX_SESSION_ID = 128
+local MAX_ACCOUNT_TEXT = 64
+local MAX_EXECUTOR_TEXT = 100
+local MAX_SUNC_TEXT = 32
+local MAX_OUTCOME_CONSEQUENCES = 16
+local MAX_OUTCOME_TEXT = 300
+local MAX_TIMESTAMP = 4102444800
 local MAX_REMOTES = 128
 local MAX_CALL_TIMES = 2000
 local function safe(fn, ...)
@@ -526,6 +542,7 @@ local shutdownRequested = false
 
 findings, findingsIndex = {}, {}
 local CATEGORIES = {"environment","hooks","remotes","scripts","character","attributes","connections","tags"}
+local MAX_FINDING_INDEX = MAX_FINDINGS_PER_CATEGORY * #CATEGORIES
 for _, c in ipairs(CATEGORIES) do findings[c] = {} end
 
 local Reputation = {entries = {}}
@@ -593,12 +610,12 @@ local function push(cat, level, weight, text, extra)
     local key = cat .. "|" .. text
     local observedWeight = type(weight) == "number" and weight or 0
     local observedLevel = SEV[level] and level or "info"
-    local extraRemote = extra and type(extra.remoteName) == "string" and extra.remoteName:sub(1, 255) or nil
-    local extraPath = extra and type(extra.scriptPath) == "string" and extra.scriptPath:sub(1, 1024) or nil
+    local extraRemote = extra and type(extra.remoteName) == "string" and extra.remoteName:sub(1, MAX_REMOTE_NAME) or nil
+    local extraPath = extra and type(extra.scriptPath) == "string" and extra.scriptPath:sub(1, MAX_SCRIPT_PATH) or nil
     local e = findingsIndex[key]
     if e then
         e.lastSeen = os.time()
-        e.count = math.min(1000000, (e.count or 0) + 1)
+        e.count = math.min(MAX_FINDING_COUNT, (e.count or 0) + 1)
         e.rawWeight = math.max(e.rawWeight or e.weight or 0, observedWeight)
         if (SEV[observedLevel] or 0) > (SEV[e.rawLevel] or 0) then e.rawLevel = observedLevel end
         if not table.find(e.sessions, sessionId) then table.insert(e.sessions, sessionId) end
@@ -616,7 +633,7 @@ local function push(cat, level, weight, text, extra)
         }
         findingsIndex[key] = e
         table.insert(findings[cat], e)
-        if #findings[cat] > 500 then
+        if #findings[cat] > MAX_FINDINGS_PER_CATEGORY then
             local removed = table.remove(findings[cat], 1)
             if removed then
                 local removedKey = findingKey(cat, removed)
@@ -632,6 +649,7 @@ end
 local STORAGE_FOLDER = "ACProbeV7"
 local storagePath
 local sessionHistory = {}
+local loadNotice = nil
 local Outcomes, Arch
 
 local function getStoragePath()
@@ -659,7 +677,8 @@ local function copySessionHeader(s)
         id=s.id, account=s.account, userId=s.userId, placeId=s.placeId, started=s.started,
         executor=s.executor, executorVersion=s.executorVersion, os=s.os, compatScore=s.compatScore,
         sUNC=s.sUNC, findingCount=s.findingCount, scanComplete=s.scanComplete,
-        endReason=s.endReason, ended=s.ended, kickMessage=s.kickMessage, findingsByKey={},
+        endReason=s.endReason, ended=s.ended, kickMessage=s.kickMessage,
+        findingsByKey={}, detailsOmitted=true,
     }
 end
 
@@ -721,23 +740,30 @@ local function buildSnapshot()
 end
 
 local function saveNow()
-    if not features.file_io then return end
+    if not features.file_io then return true end
     local ok, enc = pcall(function() return HttpService:JSONEncode(buildSnapshot()) end)
-    if ok and type(enc) == "string" then pcall(writefile, getStoragePath(), enc) end
+    if not ok then return false, "snapshot encode failed: " .. tostring(enc) end
+    if type(enc) ~= "string" then return false, "snapshot encode returned no text" end
+    local wrote, writeErr = pcall(writefile, getStoragePath(), enc)
+    if not wrote then return false, "saved file write failed: " .. tostring(writeErr) end
+    return true
 end
 
 local function persistLoad()
     if not features.file_io then return nil end
     local p = getStoragePath()
-    if type(isfile) ~= "function" then return nil end
+    if type(isfile) ~= "function" then return nil, "file check unavailable" end
     local ok, exists = pcall(isfile, p)
-    if not ok or not exists then return nil end
+    if not ok then return nil, "could not check saved file" end
+    if not exists then return nil end
     local okRead, content = pcall(readfile, p)
-    if not okRead or type(content) ~= "string" or content == "" or #content > 2 * 1024 * 1024 then return nil end
+    if not okRead then return nil, "could not read saved file: " .. tostring(content) end
+    if type(content) ~= "string" or content == "" then return nil, "saved file is empty" end
+    if #content > MAX_SNAPSHOT_BYTES then return nil, "saved file is larger than " .. MAX_SNAPSHOT_BYTES .. " bytes" end
     local okDecode, data = pcall(function() return HttpService:JSONDecode(content) end)
-    if not okDecode or type(data) ~= "table" then return nil end
-    if data.schema ~= SCHEMA and data.schema ~= LEGACY_SCHEMA then return nil end
-    if data.placeId ~= game.PlaceId then return nil end
+    if not okDecode or type(data) ~= "table" then return nil, "saved file is not valid JSON" end
+    if data.schema ~= SCHEMA and data.schema ~= LEGACY_SCHEMA then return nil, "unsupported snapshot schema " .. tostring(data.schema) end
+    if data.placeId ~= game.PlaceId then return nil, "saved file is for a different place" end
     return data
 end
 
@@ -789,38 +815,39 @@ local function mergeLoadedSessions(loaded)
     local first = math.max(1, #loaded.sessions - (MAX_SESSIONS - 1) + 1)
     for i = first, #loaded.sessions do
         local s = loaded.sessions[i]
-        if type(s) == "table" and type(s.id) == "string" and #s.id > 0 and #s.id <= 128
+        if type(s) == "table" and type(s.id) == "string" and #s.id > 0 and #s.id <= MAX_SESSION_ID
            and s.id ~= sessionId and not seenSessions[s.id] then
             local savedSession = {
                 id=s.id,
-                account=type(s.account) == "string" and s.account:sub(1, 64) or "?",
+                account=type(s.account) == "string" and s.account:sub(1, MAX_ACCOUNT_TEXT) or "?",
                 userId=isFiniteNumber(s.userId) and s.userId or nil,
                 placeId=game.PlaceId,
-                started=savedNumber(s.started, os.time(), 0, 4102444800),
-                executor=type(s.executor) == "string" and s.executor:sub(1, 100) or "Unknown",
-                executorVersion=type(s.executorVersion) == "string" and s.executorVersion:sub(1, 100) or "?",
-                os=type(s.os) == "string" and s.os:sub(1, 100) or "unknown",
+                started=savedNumber(s.started, os.time(), 0, MAX_TIMESTAMP),
+                executor=type(s.executor) == "string" and s.executor:sub(1, MAX_EXECUTOR_TEXT) or "Unknown",
+                executorVersion=type(s.executorVersion) == "string" and s.executorVersion:sub(1, MAX_EXECUTOR_TEXT) or "?",
+                os=type(s.os) == "string" and s.os:sub(1, MAX_EXECUTOR_TEXT) or "unknown",
                 compatScore=savedNumber(s.compatScore, 0, 0, 100),
-                sUNC=type(s.sUNC) == "string" and s.sUNC:sub(1, 32) or "?",
-                findingCount=savedNumber(s.findingCount, 0, 0, 10000),
+                sUNC=type(s.sUNC) == "string" and s.sUNC:sub(1, MAX_SUNC_TEXT) or "?",
+                findingCount=savedNumber(s.findingCount, 0, 0, MAX_FINDING_INDEX),
                 scanComplete=s.scanComplete == true,
-                endReason=type(s.endReason) == "string" and s.endReason:sub(1, 100) or nil,
+                endReason=type(s.endReason) == "string" and s.endReason:sub(1, MAX_EXECUTOR_TEXT) or nil,
                 ended=isFiniteNumber(s.ended) and s.ended or nil,
-                kickMessage=type(s.kickMessage) == "string" and s.kickMessage:sub(1, 500) or nil,
+                kickMessage=type(s.kickMessage) == "string" and s.kickMessage:sub(1, MAX_KICK_TEXT) or nil,
                 findingsByKey={},
+                detailsOmitted=s.detailsOmitted == true,
             }
             if not savedSession.endReason and not savedSession.ended then savedSession.endReason = "unknown" end
             if type(s.findingsByKey) == "table" then
                 local copied = 0
                 for key, value in pairs(s.findingsByKey) do
-                    if copied >= 2000 then break end
-                    if type(key) == "string" and #key > 0 and #key <= 4096 and type(value) == "table"
+                    if copied >= MAX_FINDING_INDEX then break end
+                    if type(key) == "string" and #key > 0 and #key <= MAX_KEY_LENGTH and type(value) == "table"
                        and type(value.text) == "string" and #value.text > 0 and #value.text <= MAX_FINDING_TEXT
                        and type(value.category) == "string" and findings[value.category] then
                         local level = SEV[value.level] and value.level or "info"
                         savedSession.findingsByKey[key] = {
                             level=level,
-                            weight=savedNumber(value.weight, 0, 0, 10000),
+                            weight=savedNumber(value.weight, 0, 0, MAX_WEIGHT),
                             category=value.category,
                             text=value.text,
                         }
@@ -842,41 +869,41 @@ local function mergeLoadedFindings(loaded)
     for _, cat in ipairs(CATEGORIES) do
         local list = loaded.findings[cat]
         if type(list) == "table" then
-            local startIndex = math.max(1, #list - 499)
+            local startIndex = math.max(1, #list - (MAX_FINDINGS_PER_CATEGORY - 1))
             for i = startIndex, #list do
                 local e = list[i]
                 if type(e) == "table" and type(e.text) == "string" and #e.text > 0 and #e.text <= MAX_FINDING_TEXT then
                     local key = cat .. "|" .. e.text
                     local rawLevel = SEV[e.rawLevel] and e.rawLevel or (SEV[e.level] and e.level or "info")
-                    local rawWeight = savedNumber(e.rawWeight, savedNumber(e.weight, 0, 0, 10000), 0, 10000)
-                    local count = math.floor(savedNumber(e.count, 1, 1, 1000000))
+                    local rawWeight = savedNumber(e.rawWeight, savedNumber(e.weight, 0, 0, MAX_WEIGHT), 0, MAX_WEIGHT)
+                    local count = math.floor(savedNumber(e.count, 1, 1, MAX_FINDING_COUNT))
                     local ex = findingsIndex[key]
                     if ex then
-                        ex.count = math.min(1000000, (ex.count or 1) + count - 1)
-                        local firstSeen = savedNumber(e.firstSeen, ex.firstSeen, 0, 4102444800)
-                        local lastSeen = savedNumber(e.lastSeen, ex.lastSeen, 0, 4102444800)
+                        ex.count = math.min(MAX_FINDING_COUNT, (ex.count or 1) + count - 1)
+                        local firstSeen = savedNumber(e.firstSeen, ex.firstSeen, 0, MAX_TIMESTAMP)
+                        local lastSeen = savedNumber(e.lastSeen, ex.lastSeen, 0, MAX_TIMESTAMP)
                         ex.firstSeen = math.min(ex.firstSeen or firstSeen, firstSeen)
                         ex.lastSeen = math.max(ex.lastSeen or lastSeen, lastSeen)
                         ex.rawWeight = math.max(ex.rawWeight or 0, rawWeight)
                         if (SEV[rawLevel] or 0) > (SEV[ex.rawLevel] or 0) then ex.rawLevel = rawLevel end
                         ex.sessions = ex.sessions or {}
-                        appendUnique(ex.sessions, savedStringList(e.sessions, 60, 128), 60)
+                        appendUnique(ex.sessions, savedStringList(e.sessions, MAX_SESSIONS, MAX_SESSION_ID), MAX_SESSIONS)
                         ex.accounts = ex.accounts or {}
-                        appendUnique(ex.accounts, savedStringList(e.accounts, 60, 64), 60)
-                        ex.remoteName = ex.remoteName or (type(e.remoteName) == "string" and e.remoteName:sub(1, 255) or nil)
-                        ex.scriptPath = ex.scriptPath or (type(e.scriptPath) == "string" and e.scriptPath:sub(1, 1024) or nil)
+                        appendUnique(ex.accounts, savedStringList(e.accounts, MAX_SESSIONS, MAX_ACCOUNT_TEXT), MAX_SESSIONS)
+                        ex.remoteName = ex.remoteName or (type(e.remoteName) == "string" and e.remoteName:sub(1, MAX_REMOTE_NAME) or nil)
+                        ex.scriptPath = ex.scriptPath or (type(e.scriptPath) == "string" and e.scriptPath:sub(1, MAX_SCRIPT_PATH) or nil)
                         merged = merged + 1
-                    elseif #findings[cat] < 500 then
+                    elseif #findings[cat] < MAX_FINDINGS_PER_CATEGORY then
                         local entry = {
                             key=key, level=rawLevel, weight=rawWeight,
                             rawLevel=rawLevel, rawWeight=rawWeight, text=e.text,
-                            firstSeen=savedNumber(e.firstSeen, os.time(), 0, 4102444800),
-                            lastSeen=savedNumber(e.lastSeen, os.time(), 0, 4102444800),
+                            firstSeen=savedNumber(e.firstSeen, os.time(), 0, MAX_TIMESTAMP),
+                            lastSeen=savedNumber(e.lastSeen, os.time(), 0, MAX_TIMESTAMP),
                             count=count,
-                            sessions=savedStringList(e.sessions, 60, 128),
-                            accounts=savedStringList(e.accounts, 60, 64),
-                            remoteName=type(e.remoteName) == "string" and e.remoteName:sub(1, 255) or nil,
-                            scriptPath=type(e.scriptPath) == "string" and e.scriptPath:sub(1, 1024) or nil,
+                            sessions=savedStringList(e.sessions, MAX_SESSIONS, MAX_SESSION_ID),
+                            accounts=savedStringList(e.accounts, MAX_SESSIONS, MAX_ACCOUNT_TEXT),
+                            remoteName=type(e.remoteName) == "string" and e.remoteName:sub(1, MAX_REMOTE_NAME) or nil,
+                            scriptPath=type(e.scriptPath) == "string" and e.scriptPath:sub(1, MAX_SCRIPT_PATH) or nil,
                         }
                         findingsIndex[key] = entry
                         table.insert(findings[cat], entry)
@@ -894,12 +921,12 @@ local function mergeLoadedPrefs(loaded)
         local count = 0
         for key, value in pairs(loaded.reputation) do
             if count >= MAX_REPUTATION then break end
-            if type(key) == "string" and #key > 0 and #key <= 4096 and type(value) == "table"
+            if type(key) == "string" and #key > 0 and #key <= MAX_KEY_LENGTH and type(value) == "table"
                and (value.class == "suspect" or value.class == "confirmed_ac" or value.class == "confirmed_benign") then
                 Reputation.entries[key] = {
                     class=value.class,
-                    reason=type(value.reason) == "string" and value.reason:sub(1, 500) or "",
-                    setAt=savedNumber(value.setAt, os.time(), 0, 4102444800),
+                    reason=type(value.reason) == "string" and value.reason:sub(1, MAX_REASON_TEXT) or "",
+                    setAt=savedNumber(value.setAt, os.time(), 0, MAX_TIMESTAMP),
                 }
                 count = count + 1
             end
@@ -909,7 +936,7 @@ local function mergeLoadedPrefs(loaded)
         local count = 0
         for key, value in pairs(loaded.baseline) do
             if count >= MAX_BASELINE then break end
-            if type(key) == "string" and #key > 0 and #key <= 4096 and value == true then
+            if type(key) == "string" and #key > 0 and #key <= MAX_KEY_LENGTH and value == true then
                 Baseline[key] = true
                 count = count + 1
             end
@@ -923,12 +950,12 @@ local function mergeLoadedOutcomes(loaded)
     for i = first, #loaded.outcomes do
         local outcome = loaded.outcomes[i]
         if type(outcome) == "table" and type(outcome.remote) == "string"
-           and #outcome.remote > 0 and #outcome.remote <= 255 and type(outcome.consequences) == "table" then
-            local consequences = savedStringList(outcome.consequences, 16, 300)
+           and #outcome.remote > 0 and #outcome.remote <= MAX_REMOTE_NAME and type(outcome.consequences) == "table" then
+            local consequences = savedStringList(outcome.consequences, MAX_OUTCOME_CONSEQUENCES, MAX_OUTCOME_TEXT)
             if #consequences > 0 then
                 table.insert(Outcomes.entries, {
                     remote=outcome.remote,
-                    at=savedNumber(outcome.at, os.time(), 0, 4102444800),
+                    at=savedNumber(outcome.at, os.time(), 0, MAX_TIMESTAMP),
                     consequences=consequences,
                 })
             end
@@ -1950,17 +1977,24 @@ local function renderRecommendations()
     addHeader("Recs", "Recommended next steps")
     if #Recommendations.items == 0 then
         addRow("Recs", "info", "No recommendations yet — recommendations come from scan results, outcomes, and local hook checks")
-        return
+    else
+        for _, r in ipairs(Recommendations.items) do
+            local lvl = (r.priority == "fail" and "fail") or (r.priority == "high" and "warn")
+                        or (r.priority == "warn" and "warn") or "info"
+            addRow("Recs", lvl, r.text)
+        end
+        addHeader("Recs", "Quick actions")
+        addRow("Recs", "info", "→ Probe tab: authorized-only property tests with conditional cleanup")
+        addRow("Recs", "info", "→ Hook Checks tab: local results are heuristics, not assurance about detection")
+        addRow("Recs", "info", "→ Detections tab: click to cycle reputation; Shift-click to toggle baseline")
     end
-    for _, r in ipairs(Recommendations.items) do
-        local lvl = (r.priority == "fail" and "fail") or (r.priority == "high" and "warn")
-                    or (r.priority == "warn" and "warn") or "info"
-        addRow("Recs", lvl, r.text)
-    end
-    addHeader("Recs", "Quick actions")
-    addRow("Recs", "info", "→ Probe tab: authorized-only property tests with conditional cleanup")
-    addRow("Recs", "info", "→ Hook Checks tab: local results are heuristics, not assurance about detection")
-    addRow("Recs", "info", "→ Detections tab: click to cycle reputation; Shift-click to toggle baseline")
+    addHeader("Recs", "Controls (bottom bar, left to right)")
+    addRow("Recs", "info", "Run All — scan again now; refused while startup, a scan, or a Probe runs")
+    addRow("Recs", "info", "Probe — click twice within 5 s; briefly changes local WalkSpeed, JumpPower, HipHeight")
+    addRow("Recs", "info", "Live: Off / On / Paused — opt-in local observer; Pause tries to remove it")
+    addRow("Recs", "info", "JSON — copy the current snapshot to the clipboard; nothing is uploaded")
+    addRow("Recs", "info", "Wipe — click twice within 3 s; clears memory and tries to delete the saved file")
+    addRow("Recs", "info", "Close — stop work, clean up, save, and remove this window")
 end
 
 local function renderOverview()
@@ -2003,6 +2037,7 @@ local function renderOverview()
     end
 
     addHeader("Overview", "Session history")
+    if loadNotice then addRow("Overview", "warn", "Saved snapshot not loaded: " .. loadNotice) end
     local allS = {}
     for _, s in ipairs(sessionHistory) do allS[#allS+1] = s end
     if not table.find(allS, currentSession) then allS[#allS+1] = currentSession end
@@ -2026,7 +2061,7 @@ local function renderComparison()
     end
     local previous
     for _, session in ipairs(sessionHistory) do
-        if type(session.findingsByKey) == "table" and session.scanComplete and
+        if type(session.findingsByKey) == "table" and session.scanComplete and session.detailsOmitted ~= true and
            (not previous or (session.started or 0) > (previous.started or 0)) then
             previous = session
         end
@@ -2086,6 +2121,15 @@ local function renderOutcomes()
 end
 
 local renderAll
+local function notify(text)
+    titleLabel.Text = "  Anticheat Probe v7 — " .. text
+end
+
+local function reportFailure(label, err, suffix)
+    titleLabel.Text = "  Anticheat Probe v7 — " .. label .. (suffix and ("; " .. suffix) or "")
+    if type(warn) == "function" then pcall(warn, "Anticheat Probe " .. label .. ": " .. tostring(err)) end
+end
+
 local function renderDetections()
     local cats = {"remotes", "hooks", "scripts", "connections", "attributes", "tags", "character", "environment"}
     local all = {}
@@ -2125,7 +2169,7 @@ local function renderDetections()
                         local finding = findingsIndex[key]
                         if finding then applyFindingState(finding, key) end
                     else
-                        titleLabel.Text = "  Anticheat Probe v7 — baseline limit reached; no change made"
+                        notify("baseline limit reached; no change made")
                         return
                     end
                 else
@@ -2136,8 +2180,9 @@ local function renderDetections()
                         or "unknown"
                     Reputation.Set(key, nxt)
                 end
-                saveNow()
+                local saved, saveErr = saveNow()
                 renderAll()
+                if not saved then reportFailure("detections save failed", saveErr) end
             end)
     end
     addHeader("Detections", "Baseline controls")
@@ -2268,11 +2313,6 @@ renderAll = function()
     renderStealth()
     renderTest()
     renderFingerprint()
-end
-
-local function reportFailure(label, err, suffix)
-    titleLabel.Text = "  Anticheat Probe v7 — " .. label .. (suffix and ("; " .. suffix) or "")
-    if type(warn) == "function" then pcall(warn, "Anticheat Probe " .. label .. ": " .. tostring(err)) end
 end
 
 -- ============================================================
@@ -2415,17 +2455,26 @@ local function runAutoProbes()
         end
     end
     AutoProbe.autoLive = false
+    local failure = nil
+    for _, r in ipairs(AutoProbe.results) do
+        if r.level == "fail" then failure = r.name .. " — " .. tostring(r.msg or "failed"); break end
+    end
     if not shutdownRequested then
+        local saved, saveErr = false, nil
         local finishOk, finishErr = pcall(function()
-            saveNow()
+            saved, saveErr = saveNow()
             renderAll()
         end)
-        if finishOk then
-            titleLabel.Text = detachReport
-                and ("  Anticheat Probe v7 — " .. detachReport)
-                or "  Anticheat Probe v7"
+        if not finishOk then
+            reportFailure("probe display failed", finishErr, detachReport or failure)
+        elseif not saved then
+            reportFailure("probe save failed", saveErr, detachReport or failure)
+        elseif failure then
+            notify("probe failure: " .. failure .. (detachReport and ("; " .. detachReport) or ""))
+        elseif detachReport then
+            notify(detachReport)
         else
-            reportFailure("probe display failed", finishErr, detachReport)
+            titleLabel.Text = "  Anticheat Probe v7"
         end
     end
 end
@@ -2443,7 +2492,10 @@ local probes = {
 }
 
 local function runAll()
-    if running or startupRunning or AutoProbe.running or shutdownRequested then return end
+    if shutdownRequested then return end
+    if AutoProbe.running then notify("Run All refused: a probe sequence is running"); return end
+    if running then notify("Run All refused: a scan is already running"); return end
+    if startupRunning then notify("Run All refused: startup checks are still running"); return end
     running = true
     currentSession.scanComplete = false
     local scanOk = true
@@ -2467,15 +2519,18 @@ local function runAll()
     running = false
     currentSession.scanComplete = scanOk
     if shutdownRequested then return end
+    local saved, saveErr = false, nil
     local finishOk, finishErr = pcall(function()
         runStealth()
-        saveNow()
+        saved, saveErr = saveNow()
         renderAll()
     end)
-    if finishOk then
-        titleLabel.Text = "  Anticheat Probe v7"
-    else
+    if not finishOk then
         reportFailure("scan display failed", finishErr)
+    elseif not saved then
+        reportFailure("save failed", saveErr)
+    else
+        titleLabel.Text = "  Anticheat Probe v7"
     end
 end
 
@@ -2483,11 +2538,18 @@ local function startLive()
     if liveOn or shutdownRequested then return false end
     if Profiler.detachFailed then
         liveBtn.Text = "Detach failed"
+        notify("Live refused: the observer is not detached safely; reload the client")
         return false
     end
     installProfilerHook()
+    if Profiler.detachFailed then
+        liveBtn.Text = "Detach failed"
+        notify("Live refused: observer could not be installed and relocked safely; reload the client")
+        return false
+    end
     if not Profiler.installed then
         liveBtn.Text = "Hook unavailable"
+        notify("Live refused: observer hook unavailable in this executor")
         return false
     end
     liveOn = true
@@ -2519,7 +2581,17 @@ end
 runBtn.MouseButton1Click:Connect(runAll)
 local probeArmedUntil, probeArmToken = 0, 0
 probeBtn.MouseButton1Click:Connect(function()
-    if AutoProbe.running or running or startupRunning or shutdownRequested then return end
+    if shutdownRequested then return end
+    if AutoProbe.running or running or startupRunning then
+        probeArmedUntil = 0
+        probeArmToken = probeArmToken + 1
+        probeBtn.Text = "Probe"
+        local reason = AutoProbe.running and "a probe sequence is already running"
+            or (running and "a scan is running")
+            or "startup checks are still running"
+        notify("Probe refused: " .. reason)
+        return
+    end
     if os.clock() > probeArmedUntil then
         probeArmedUntil = os.clock() + 5
         probeArmToken = probeArmToken + 1
@@ -2547,13 +2619,21 @@ probeBtn.MouseButton1Click:Connect(function()
 end)
 liveBtn.MouseButton1Click:Connect(function()
     if shutdownRequested then return end
-    if liveOn then stopLive() else startLive() end
+    if liveOn then
+        if not stopLive() then notify("Live pause failed: observer could not be detached; reload the client") end
+    else startLive() end
 end)
 exportBtn.MouseButton1Click:Connect(function()
-    if not features.setclipboard then exportBtn.Text = "No clip"; task.wait(1); exportBtn.Text = "JSON"; return end
+    if not features.setclipboard then
+        exportBtn.Text = "No clip"
+        notify("JSON refused: clipboard unavailable in this executor")
+        task.wait(1); exportBtn.Text = "JSON"; return
+    end
     local snapOk, payload = pcall(buildSnapshot)
     if not snapOk or type(payload) ~= "table" then
-        exportBtn.Text = "Snap err"; task.wait(1); exportBtn.Text = "JSON"; return
+        exportBtn.Text = "Snap err"
+        notify("JSON failed: snapshot build failed: " .. tostring(payload))
+        task.wait(1); exportBtn.Text = "JSON"; return
     end
     payload.score = scoreAll()
     payload.band = (threatBand(scoreAll()))
@@ -2563,9 +2643,17 @@ exportBtn.MouseButton1Click:Connect(function()
     payload.compat = {score=Compat.score, passed=Compat.passed, failed=Compat.failed, results=Compat.results}
     payload.exportedAt = os.time()
     local ok, json = pcall(HttpService.JSONEncode, HttpService, payload)
-    if not ok then exportBtn.Text = "Enc err"; task.wait(1); exportBtn.Text = "JSON"; return end
-    local copied = pcall(setclipboard, json)
-    if not copied then exportBtn.Text = "Copy err"; task.wait(1); exportBtn.Text = "JSON"; return end
+    if not ok then
+        exportBtn.Text = "Enc err"
+        notify("JSON failed: encode failed: " .. tostring(json))
+        task.wait(1); exportBtn.Text = "JSON"; return
+    end
+    local copied, copyErr = pcall(setclipboard, json)
+    if not copied then
+        exportBtn.Text = "Copy err"
+        notify("JSON failed: clipboard copy failed: " .. tostring(copyErr))
+        task.wait(1); exportBtn.Text = "JSON"; return
+    end
     exportBtn.Text = "Copied!"
     task.wait(1); exportBtn.Text = "JSON"
 end)
@@ -2589,6 +2677,7 @@ wipeBtn.MouseButton1Click:Connect(function()
     wipeArmToken = wipeArmToken + 1
     if running or AutoProbe.running or startupRunning then
         wipeBtn.Text = "Busy"
+        notify("Wipe refused: a scan or probe is running")
         task.delay(1, function() if wipeBtn.Parent and wipeBtn.Text == "Busy" then wipeBtn.Text = "Wipe" end end)
         return
     end
@@ -2596,7 +2685,7 @@ wipeBtn.MouseButton1Click:Connect(function()
     if liveOn or Profiler.installed or Profiler.detachFailed then hookDetached = stopLive() end
     Outcomes.generation = Outcomes.generation + 1
     Outcomes.active = {}
-    local fileDeleted = persistDelete()
+    local fileDeleted, deleteErr = persistDelete()
     for _, c in ipairs(CATEGORIES) do
         for i = #findings[c], 1, -1 do findings[c][i] = nil end
     end
@@ -2612,7 +2701,7 @@ wipeBtn.MouseButton1Click:Connect(function()
     renderAll()
     wipeBtn.Text = fileDeleted and "Wiped" or "Memory only"
     local issues = {}
-    if not fileDeleted then issues[#issues+1] = "saved file could not be deleted" end
+    if not fileDeleted then issues[#issues+1] = "saved file not deleted: " .. tostring(deleteErr or "unknown reason") end
     if not hookDetached then issues[#issues+1] = "observer could not be detached; reload the client" end
     if #issues > 0 then
         titleLabel.Text = "In-memory data cleared; " .. table.concat(issues, "; ") .. "."
@@ -2620,12 +2709,17 @@ wipeBtn.MouseButton1Click:Connect(function()
     task.wait(1)
     if wipeBtn.Parent then wipeBtn.Text = "Wipe" end
 end)
-local closePending, closeAnywayAvailable = false, false
+local closePending, closeAnywayAvailable, closeWithoutSaveAvailable = false, false, false
 closeBtn.MouseButton1Click:Connect(function()
     if closePending then return end
     if closeAnywayAvailable then
         -- The observer is inactive, but another hook may have replaced our metatable entry.
         -- Keep the load guard set so this session cannot stack another observer.
+        screenGui:Destroy()
+        return
+    end
+    if closeWithoutSaveAvailable then
+        clearLoadedGuard()
         screenGui:Destroy()
         return
     end
@@ -2637,8 +2731,10 @@ closeBtn.MouseButton1Click:Connect(function()
         while AutoProbe.running or running or startupRunning do task.wait(0.05) end
         local detached = stopLive()
         if not detached then
-            saveNow()
-            titleLabel.Text = "Could not detach the observer safely. Close anyway and reload the client."
+            local saved, saveErr = saveNow()
+            local detachMsg = "Could not detach the observer safely. Close anyway and reload the client."
+            if not saved then detachMsg = detachMsg .. " Snapshot save failed: " .. tostring(saveErr) .. "." end
+            titleLabel.Text = detachMsg
             closeBtn.Text = "Close anyway"
             closeAnywayAvailable = true
             closePending = false
@@ -2646,7 +2742,16 @@ closeBtn.MouseButton1Click:Connect(function()
         end
         currentSession.endReason = "closed"
         currentSession.ended = os.time()
-        saveNow()
+        local saved, saveErr = saveNow()
+        if not saved then
+            currentSession.endReason = nil
+            currentSession.ended = nil
+            notify("close save failed: " .. tostring(saveErr) .. ". Observer detached. Click Close again to close without saving.")
+            closeBtn.Text = "Close anyway"
+            closeWithoutSaveAvailable = true
+            closePending = false
+            return
+        end
         clearLoadedGuard()
         screenGui:Destroy()
     end)
@@ -2667,7 +2772,8 @@ task.spawn(function()
         currentSession.compatScore = Compat.score
         currentSession.sUNC = sUNC.count .. "/" .. sUNC.total
 
-        local loaded = persistLoad()
+        local loaded, loadErr = persistLoad()
+        loadNotice = loadErr
         local merged = 0
         if loaded then merged = mergeLoaded(loaded) end
 
