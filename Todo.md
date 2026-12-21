@@ -41,6 +41,17 @@
 - [x] Match Detections reputation and baseline keys to each finding's stored key.
 - [x] Add source-contract tests for the second-round fixes.
 
+## Third-round fixes (source review)
+
+- [x] Refuse Run All while a Probe sequence is running, so scans cannot read probe-modified character values.
+- [x] Keep `currentSession.findingsByKey` in sync with the 500-per-category findings cap by removing evicted keys, and cap pushed finding text and optional remote/path fields at the same limits the loader accepts.
+- [x] Refresh `compatScore` and `findingCount` inside `buildSnapshot` so saved files and clipboard export share one update path; save only session headers for older history rows so snapshots do not repeat finding text for every session.
+- [x] Reject empty strings in restored string lists.
+- [x] Bound runtime growth: reputation drops its oldest entry at 2,000, baseline refuses new marks at 2,000 with a visible no-change message, profiling keeps at most 128 distinct remotes plus one combined row and 2,000 call timestamps per remote, and Wipe resets the remote counter.
+- [x] Re-run local hook checks when the Hook Checks view renders, guard `Humanoid:GetState()` errors, and share `findingKey`, `countKeys`, `getCharacterParts`, and `reportFailure` helpers instead of duplicate code.
+- [x] Replace forward-looking empty-state text in the Recs and Fingerprint tabs with statements of fact.
+- [x] Add source-contract tests for the third-round fixes and update README/Todo.
+
 ## Runtime validation still needed
 
 - [ ] In an authorized Roblox test place, verify Live attaches only after clicking, pauses by detaching, and handles a changed `__namecall` entry without overwriting it.
